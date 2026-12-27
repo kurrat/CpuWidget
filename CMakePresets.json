@@ -1,0 +1,35 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": { "major": 3, "minor": 25, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "mingw-x64",
+      "displayName": "MinGW-w64 x64 (UCRT64, GCC)",
+      "description": "Native standalone Windows binary via MinGW-w64 / UCRT64.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/mingw-x64",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_COMPILER": "C:/msys64/ucrt64/bin/g++.exe",
+        "CMAKE_RC_COMPILER": "C:/msys64/ucrt64/bin/windres.exe",
+        "CMAKE_MAKE_PROGRAM": "C:/msys64/ucrt64/bin/ninja.exe"
+      },
+      "environment": {
+        "PATH": "C:/msys64/ucrt64/bin;$penv{PATH}"
+      }
+    },
+    {
+      "name": "mingw-x64-debug",
+      "inherits": "mingw-x64",
+      "displayName": "MinGW-w64 x64 (UCRT64, GCC) Debug",
+      "binaryDir": "${sourceDir}/build/mingw-x64-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "mingw-x64", "configurePreset": "mingw-x64" },
+    { "name": "mingw-x64-debug", "configurePreset": "mingw-x64-debug" }
+  ]
+}
