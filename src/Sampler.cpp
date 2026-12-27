@@ -43,6 +43,8 @@ struct Accum {
   std::wstring name;
   int count = 0;
   int64_t cpu = 0;
+  uint32_t pid = 0;
+  int64_t pidCpu = -1;
 };
 
 }  // namespace
@@ -108,6 +110,10 @@ bool Sampler::sample(Sample& out) {
       if (a.count == 0) a.name = std::move(name);
       a.count++;
       a.cpu += delta;
+      if (delta > a.pidCpu) {
+        a.pidCpu = delta;
+        a.pid = pid;
+      }
     }
     if (pi->NextEntryOffset == 0) break;
     p += pi->NextEntryOffset;
@@ -133,6 +139,7 @@ bool Sampler::sample(Sample& out) {
     ProcGroup g;
     g.name = std::move(a.name);
     g.count = a.count;
+    g.pid = a.pid;
     g.percent = std::min(100.0, 100.0 * static_cast<double>(a.cpu) / static_cast<double>(allDelta));
     out.groups.push_back(std::move(g));
   }

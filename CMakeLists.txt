@@ -19,6 +19,7 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 add_executable(CpuWidget WIN32
   src/main.cpp
   src/Sampler.cpp
+  src/Descriptions.cpp
   src/CpuWidget.rc
 )
 
@@ -57,6 +58,7 @@ target_link_libraries(CpuWidget PRIVATE
   dwmapi    # rounded corners
   shell32   # tray icon
   advapi32  # autostart registry value
+  version   # file descriptions
   user32
   gdi32
 )

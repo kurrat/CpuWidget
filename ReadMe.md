@@ -16,7 +16,8 @@ Start `CpuWidget.exe`. A widget appears in the top right corner and an icon in t
 | --- | --- | --- |
 | Widget | Drag | Move it; the position is remembered |
 | Widget | Right click | Menu |
-| Widget | Double click | Open Task Manager |
+| Widget | Click on the rows | Switch between exe names and descriptions |
+| Widget | Double click on the header | Open Task Manager |
 | Tray icon | Left click | Show or hide the widget |
 | Tray icon | Right click | Menu |
 | Tray icon | Hover | Total load and the three busiest groups |
@@ -31,6 +32,9 @@ Colours: green below 60 %, amber from 60 %, red from 85 %.
 - **Click-through**: mouse clicks pass through the widget. Use the tray icon to get the menu back.
 - **Refresh every**: 0.5, 1, 2 or 5 seconds.
 - **Rows**: how many groups to list.
+- **Show descriptions**: list each group by the description stored in its exe
+  (`Microsoft Defender Antimalware Service` instead of `MsMpEng`), as Task Manager does.
+  The same as a click on the rows. An exe without a description keeps its name.
 - **Percent of one core**: show the rows as in `top` on Linux, where 100 % is one
   fully used core. Otherwise 100 % is the whole machine.
 - **Notify on sustained high load**: a tray notification when the alert starts (see below).
@@ -68,6 +72,9 @@ first; Windows locks the exe while it runs.
   snapshot and sums the differences by image name. No admin rights are needed,
   and system processes are included.
 - The total comes from `GetSystemTimes`.
+- Descriptions come from the version resource of the exe. Each name is looked up
+  once, when it first appears in a row while descriptions are shown, and then kept
+  in memory.
 
 ## Limits
 - A process that starts and exits between two snapshots is not counted. During a
@@ -83,6 +90,7 @@ first; Windows locks the exe while it runs.
 | Path | What |
 | --- | --- |
 | `src/Sampler.h`, `.cpp` | Measuring; no UI |
+| `src/Descriptions.h`, `.cpp` | File description per exe name, cached |
 | `src/main.cpp` | Window, painting, tray, menu, settings |
 | `src/CpuWidget.rc`, `app.manifest`, `app.ico` | Version info, DPI awareness, icon |
 | `tools/make_icon.ps1` | Draws the icon |

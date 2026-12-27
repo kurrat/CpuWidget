@@ -4,13 +4,16 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <windowsx.h>
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cwchar>
 #include <deque>
 #include <string>
 
+#include "Descriptions.h"
 #include "Sampler.h"
 #include "resource.h"
 
@@ -29,6 +32,7 @@ enum MenuId : UINT {
   IDM_TOPMOST,
   IDM_CLICKTHROUGH,
   IDM_PERCORE,
+  IDM_DESCRIPTIONS,
   IDM_NOTIFY,
   IDM_AUTOSTART,
   IDM_TASKMGR,
@@ -64,6 +68,7 @@ struct Settings {
   int intervalMs = 1000;
   int rows = 6;
   int perCore = 0;        // show percentages with 100 % = one core
+  int descriptions = 0;   // rows show the exe's file description instead of its name
   int notify = 0;         // tray notification on sustained load
   int alertPercent = 85;  // total load that counts as "high"
   int alertSeconds = 20;  // how long it must last
@@ -89,6 +94,9 @@ struct App {
   ULONGLONG highSince = 0;  // tick when the load went over the threshold, 0 = not over
   bool alert = false;
   bool notified = false;
+
+  bool pressed = false;  // left button went down on the widget and has not moved far
+  POINT pressPoint{};
 };
 
 App g;
@@ -116,6 +124,7 @@ void loadSettings() {
   s.intervalMs = std::clamp(readInt(L"IntervalMs", s.intervalMs), 250, 60000);
   s.rows = std::clamp(readInt(L"Rows", s.rows), 1, 20);
   s.perCore = readInt(L"PercentOfOneCore", s.perCore) != 0;
+  s.descriptions = readInt(L"ShowDescriptions", s.descriptions) != 0;
   s.notify = readInt(L"Notify", s.notify) != 0;
   s.alertPercent = std::clamp(readInt(L"AlertPercent", s.alertPercent), 1, 100);
   s.alertSeconds = std::clamp(readInt(L"AlertSeconds", s.alertSeconds), 1, 3600);
@@ -132,6 +141,7 @@ void saveSettings() {
   writeInt(L"IntervalMs", s.intervalMs);
   writeInt(L"Rows", s.rows);
   writeInt(L"PercentOfOneCore", s.perCore);
+  writeInt(L"ShowDescriptions", s.descriptions);
   writeInt(L"Notify", s.notify);
   writeInt(L"AlertPercent", s.alertPercent);
   writeInt(L"AlertSeconds", s.alertSeconds);
@@ -193,8 +203,13 @@ void formatPercent(wchar_t* out, size_t size, double percentOfMachine) {
     swprintf(out, size, L"%.0f%%", value);
 }
 
-std::wstring groupLabel(const ProcGroup& group) {
+// described: use the exe's file description where there is one (widget rows).
+std::wstring groupLabel(const ProcGroup& group, bool described = false) {
   std::wstring label = group.name;
+  if (described) {
+    const std::wstring& description = describeProcess(group.name, group.pid);
+    if (!description.empty()) label = description;
+  }
   if (group.count > 1) {
     wchar_t count[24];
     swprintf(count, 24, L" \u00D7%d", group.count);
@@ -213,6 +228,8 @@ void createFonts() {
                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                            DEFAULT_PITCH, L"Segoe UI");
 }
+
+int rowsTop() { return scale(10) + scale(42); }
 
 SIZE widgetSize() {
   const int pad = scale(10);
@@ -301,7 +318,7 @@ void paint(HDC target) {
     SetTextColor(dc, kText);
     DrawTextW(dc, text, -1, &value, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-    const std::wstring label = groupLabel(group);
+    const std::wstring label = groupLabel(group, g.settings.descriptions != 0);
     RECT name{row.left + scale(5), row.top, value.left - scale(4), row.bottom};
     DrawTextW(dc, label.c_str(), -1, &name,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
@@ -530,6 +547,10 @@ void onCommand(UINT id) {
         s.perCore = !s.perCore;
         InvalidateRect(g.hwnd, nullptr, FALSE);
         break;
+      case IDM_DESCRIPTIONS:
+        s.descriptions = !s.descriptions;
+        InvalidateRect(g.hwnd, nullptr, FALSE);
+        break;
       case IDM_NOTIFY:
         s.notify = !s.notify;
         break;
@@ -583,6 +604,7 @@ void showMenu() {
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(interval), L"Refresh every");
   AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(rows), L"Rows");
+  AppendMenuW(menu, checked(s.descriptions), IDM_DESCRIPTIONS, L"Show descriptions");
   AppendMenuW(menu, checked(s.perCore), IDM_PERCORE, L"Percent of one core");
   AppendMenuW(menu, checked(s.notify), IDM_NOTIFY, L"Notify on sustained high load");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -626,15 +648,51 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_ERASEBKGND:
       return 1;
 
-    case WM_NCHITTEST:
-      return HTCAPTION;  // drag anywhere
-
-    case WM_NCRBUTTONUP:
-      showMenu();
+    // Left button: a click on the rows switches between names and descriptions,
+    // a drag anywhere moves the widget. Which one it is shows only once the
+    // mouse moves or the button comes up, so the press is remembered here.
+    case WM_LBUTTONDOWN:
+      g.pressed = true;
+      g.pressPoint = POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+      SetCapture(hwnd);
       return 0;
 
-    case WM_NCLBUTTONDBLCLK:
-      onCommand(IDM_TASKMGR);
+    case WM_MOUSEMOVE:
+      if (g.pressed) {
+        const int dx = GET_X_LPARAM(lParam) - g.pressPoint.x;
+        const int dy = GET_Y_LPARAM(lParam) - g.pressPoint.y;
+        if (abs(dx) > GetSystemMetrics(SM_CXDRAG) || abs(dy) > GetSystemMetrics(SM_CYDRAG)) {
+          g.pressed = false;
+          ReleaseCapture();
+          SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);  // let Windows move the window
+        }
+      }
+      return 0;
+
+    case WM_LBUTTONUP:
+      if (g.pressed) {
+        g.pressed = false;
+        ReleaseCapture();
+        if (GET_Y_LPARAM(lParam) >= rowsTop()) onCommand(IDM_DESCRIPTIONS);
+      }
+      return 0;
+
+    case WM_CAPTURECHANGED:
+      g.pressed = false;
+      return 0;
+
+    case WM_LBUTTONDBLCLK:
+      if (GET_Y_LPARAM(lParam) < rowsTop()) {
+        onCommand(IDM_TASKMGR);  // double click on the header
+      } else {
+        g.pressed = true;  // on the rows it is just a second click
+        g.pressPoint = POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        SetCapture(hwnd);
+      }
+      return 0;
+
+    case WM_RBUTTONUP:
+      showMenu();
       return 0;
 
     case WM_EXITSIZEMOVE: {
@@ -705,6 +763,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
   WNDCLASSEXW wc{};
   wc.cbSize = sizeof(wc);
+  wc.style = CS_DBLCLKS;
   wc.lpfnWndProc = windowProc;
   wc.hInstance = instance;
   wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);

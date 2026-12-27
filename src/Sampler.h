@@ -9,6 +9,7 @@
 struct ProcGroup {
   std::wstring name;   // image name without ".exe"
   int count = 0;       // running processes of that name
+  uint32_t pid = 0;    // the busiest process of that name
   double percent = 0;  // share of the whole machine's CPU, 0..100
 };
 
