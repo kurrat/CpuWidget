@@ -17,7 +17,11 @@ struct DriveInfo {
   std::wstring device;    // model of the disk; for a network drive \\server\share
   uint64_t total = 0;     // bytes
   uint64_t free = 0;      // bytes the user can still write
-  DriveHealth health = DriveHealth::Unknown;  // as Windows reports it for the disk
+  // The worse of what Windows reports for the disk and what its own values say.
+  DriveHealth health = DriveHealth::Unknown;
+  std::wstring problem;   // what the disk's values show, e.g. "pending sectors: 8"; else empty
+  int temperature = -1;   // degrees Celsius, -1: not known
+  int lifeUsed = -1;      // percent of an SSD's rated life, -1: not known
 
   bool operator==(const DriveInfo&) const = default;
 };

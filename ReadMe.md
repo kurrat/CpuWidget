@@ -23,6 +23,7 @@ Start `CpuWidget.exe`. A widget appears in the top right corner and an icon in t
 | Widget | Double click on the header | Open Task Manager |
 | Drives window | Drag | Move it; the position is remembered |
 | Drives window | Right click | Menu |
+| Drives window | Click on a row | Switch between free space and disk details |
 | Drives window | Double click on a row | Open the drive in Explorer |
 | Tray icon | Left click | Show or hide the widget and the drives window |
 | Tray icon | Right click | Menu |
@@ -36,6 +37,8 @@ Colours: green below 60 %, amber from 60 %, red from 85 %.
 ### Menu
 - **Show widget**, **Always on top**, **Opacity**. They apply to both windows.
 - **Show drives**: the drives window (see below). Off by default.
+- **Show disk details**: the rows of the drives window show the disk instead of
+  the free space. The same as a click on a row.
 - **Click-through**: mouse clicks pass through the widget. Use the tray icon to get the menu back.
 - **Refresh every**: 0.5, 1, 2 or 5 seconds.
 - **Rows**: how many groups to list.
@@ -63,17 +66,30 @@ A new window appears below the widget; it is as wide and moves on its own.
 - The bar shows how full the drive is: green, amber from 75 %, red from 90 %
   (where Explorer turns red). The number is the free space.
 - The strip at the left end of a row is the health of the disk the drive lies on:
-  green healthy, amber warning, red unhealthy, grey unknown. It is the status
-  that Windows shows under Settings > System > Storage > Disks & volumes and
-  that `Get-PhysicalDisk` prints. Network drives, RAM disks and virtual drives
-  such as Google Drive have none.
+  green healthy, amber warning, red unhealthy, grey unknown. Network drives and
+  RAM disks have none.
 - When a disk turns to warning or unhealthy, the name of its drives takes that
-  colour and a tray notification names the drive and the disk. This also happens
-  while the windows are hidden, as long as **Show drives** is on.
+  colour and a tray notification names the drive, the reason and the disk. This
+  also happens while the windows are hidden, as long as **Show drives** is on.
 - A network drive whose server does not answer is listed as `offline`.
 
-Local drives are read every 15 seconds, network drives every 2 minutes, health
-every 30 minutes, and all of them when a drive is plugged in, removed or mapped.
+Health is the worse of two sources:
+- The status that Windows shows under Settings > System > Storage > Disks &
+  volumes and that `Get-PhysicalDisk` prints.
+- The disk's own values, so that the warning comes before Windows gives one:
+
+  | Disk | Warning | Unhealthy |
+  | --- | --- | --- |
+  | NVMe | spare low, too hot, backup failed, any media error, 90 % or more worn | reliability degraded, read-only |
+  | SATA | any reallocated, pending or uncorrectable sector | failure predicted by the disk |
+
+With **Show disk details** a row shows the model of the disk (for a network
+drive the share), its temperature and how worn an SSD is, and the bar shows the
+wear. In place of these stands the reason, if the disk is not healthy.
+
+Local drives are read every 15 seconds, network drives every 2 minutes, the
+disks' values every 5 minutes, the status of Windows every 30 minutes, and all of
+them when a drive is plugged in, removed or mapped.
 
 ### Settings
 Settings are kept in `CpuWidget.ini` next to the exe, written when a setting
@@ -104,9 +120,11 @@ first; Windows locks the exe while it runs.
   in memory.
 
 - Drives are read on a second thread, so a network drive that hangs does not
-  freeze the windows. Health comes from the Windows storage service through WMI
-  (`MSFT_Disk` and `MSFT_PhysicalDisk`, the worse of the two); no admin rights
-  are needed.
+  freeze the windows or the CPU display. The status of Windows comes from its
+  storage service through WMI (`MSFT_Disk` and `MSFT_PhysicalDisk`). The disks'
+  own values are the NVMe health log (`IOCTL_STORAGE_QUERY_PROPERTY`) and the
+  SMART attributes of SATA disks (`IOCTL_STORAGE_PREDICT_FAILURE`). None of this
+  needs admin rights.
 
 ## Limits
 - A process that starts and exits between two snapshots is not counted. During a
@@ -117,9 +135,11 @@ first; Windows locks the exe while it runs.
 - Time spent in interrupts counts in the total but belongs to no process.
 - Processes are grouped by name only, so unrelated programs with the same exe
   name share a row.
-- Health is the verdict of Windows, not the SMART values themselves: wear,
-  temperature and error counts are not shown, and Windows only reports a
-  warning once the disk itself signals a problem.
+- The wear of a SATA SSD is shown only where the makers agree on the attribute
+  (Samsung, Micron and Crucial, and disks with "SSD life left"), and it never
+  raises a warning. Disks behind most USB adapters give no values at all.
+- An NVMe media error or a reallocated sector is counted for the life of the
+  disk, so such a disk stays amber.
 - A drive without a letter (mounted into a folder) is not listed.
 
 ## Source layout

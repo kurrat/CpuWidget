@@ -14,12 +14,19 @@ namespace {
 const DWORD kLocalMs = 15 * 1000;         // free space of local drives
 const DWORD kNetworkMs = 2 * 60 * 1000;   // network drives: do not keep a server awake
 const DWORD kHealthMs = 30 * 60 * 1000;   // health changes slowly and the query is not free
+const DWORD kDetailsMs = 5 * 60 * 1000;   // temperature, wear and error counts of the disks
 const DWORD kHealthRetryMs = 60 * 1000;   // after a failed query (WMI not up yet at logon)
 const long kWmiTimeoutMs = 10 * 1000;
 
 struct Disk {
-  DriveHealth health = DriveHealth::Unknown;
+  DriveHealth reported = DriveHealth::Unknown;  // by Windows
+  DriveHealth measured = DriveHealth::Unknown;  // from the disk's own values
   std::wstring name;
+  std::wstring problem;
+  int temperature = -1;
+  int lifeUsed = -1;
+
+  DriveHealth health() const { return std::max(reported, measured); }
 };
 using DiskMap = std::unordered_map<uint32_t, Disk>;  // by disk number
 
@@ -121,7 +128,7 @@ bool queryClass(IWbemServices* services, const wchar_t* query, const wchar_t* nu
     if (readNumber(object, numberProperty, number) && number >= 0 &&
         readNumber(object, L"HealthStatus", status)) {
       Disk& disk = disks[static_cast<uint32_t>(number)];
-      disk.health = std::max(disk.health, toHealth(status));
+      disk.reported = std::max(disk.reported, toHealth(status));
       if (disk.name.empty()) disk.name = readText(object, L"FriendlyName");
     }
     object->Release();
@@ -160,9 +167,144 @@ bool queryHealth(DiskMap& disks) {
   return ok;
 }
 
+// ---------------------------------------------------------------- the disk's own values
+
+// These requests need no access rights on the disk, so no admin rights either.
+
+void addProblem(Disk& disk, DriveHealth level, const wchar_t* text, unsigned long long count = 0) {
+  disk.measured = std::max(disk.measured, level);
+  if (!disk.problem.empty()) disk.problem += L", ";
+  disk.problem += text;
+  if (count) disk.problem += L": " + std::to_wstring(count);
+}
+
+// NVMe: the SMART / health log page, the same for every make.
+bool readNvme(HANDLE device, Disk& disk) {
+  const DWORD kLogSize = 512;
+  unsigned char buffer[FIELD_OFFSET(STORAGE_PROPERTY_QUERY, AdditionalParameters) +
+                       sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA) + kLogSize] = {};
+  auto* query = reinterpret_cast<STORAGE_PROPERTY_QUERY*>(buffer);
+  query->PropertyId = StorageDeviceProtocolSpecificProperty;
+  query->QueryType = PropertyStandardQuery;
+  auto* request = reinterpret_cast<STORAGE_PROTOCOL_SPECIFIC_DATA*>(query->AdditionalParameters);
+  request->ProtocolType = ProtocolTypeNvme;
+  request->DataType = NVMeDataTypeLogPage;
+  request->ProtocolDataRequestValue = 2;  // SMART / health information
+  request->ProtocolDataOffset = sizeof(STORAGE_PROTOCOL_SPECIFIC_DATA);
+  request->ProtocolDataLength = kLogSize;
+
+  DWORD bytes = 0;
+  if (!DeviceIoControl(device, IOCTL_STORAGE_QUERY_PROPERTY, buffer, sizeof(buffer), buffer,
+                       sizeof(buffer), &bytes, nullptr))
+    return false;
+  const auto* answer = reinterpret_cast<const STORAGE_PROTOCOL_DATA_DESCRIPTOR*>(buffer);
+  const STORAGE_PROTOCOL_SPECIFIC_DATA& data = answer->ProtocolSpecificData;
+  const size_t start = FIELD_OFFSET(STORAGE_PROTOCOL_DATA_DESCRIPTOR, ProtocolSpecificData) +
+                       static_cast<size_t>(data.ProtocolDataOffset);
+  if (data.ProtocolDataLength < kLogSize || start + kLogSize > sizeof(buffer)) return false;
+  const unsigned char* log = buffer + start;
+
+  const unsigned critical = log[0];
+  const int kelvin = log[1] | (log[2] << 8);
+  const unsigned spare = log[3];
+  const unsigned spareThreshold = log[4];
+  const unsigned used = log[5];
+  unsigned long long mediaErrors = 0;  // 16 bytes; anything above the lower 8 is just "many"
+  for (int i = 15; i >= 0; --i) {
+    if (i >= 8 && log[160 + i]) mediaErrors = ~0ull;
+    if (i < 8 && mediaErrors != ~0ull) mediaErrors = (mediaErrors << 8) | log[160 + i];
+  }
+
+  disk.measured = DriveHealth::Healthy;
+  if (kelvin > 0) disk.temperature = std::max(0, kelvin - 273);
+  disk.lifeUsed = static_cast<int>(std::min(used, 100u));
+  if (critical & 0x04) addProblem(disk, DriveHealth::Unhealthy, L"reliability degraded");
+  if (critical & 0x08) addProblem(disk, DriveHealth::Unhealthy, L"read-only");
+  if ((critical & 0x01) || spare < spareThreshold) addProblem(disk, DriveHealth::Warning, L"spare low");
+  if (critical & 0x02) addProblem(disk, DriveHealth::Warning, L"too hot");
+  if (critical & 0x10) addProblem(disk, DriveHealth::Warning, L"backup failed");
+  if (mediaErrors) addProblem(disk, DriveHealth::Warning, L"media errors", mediaErrors);
+  if (used >= 90) addProblem(disk, DriveHealth::Warning, L"worn out");
+  return true;
+}
+
+// SATA: the SMART attributes, which come with the failure prediction.
+bool readSmart(HANDLE device, Disk& disk) {
+  STORAGE_PREDICT_FAILURE data{};
+  DWORD bytes = 0;
+  if (!DeviceIoControl(device, IOCTL_STORAGE_PREDICT_FAILURE, nullptr, 0, &data, sizeof(data),
+                       &bytes, nullptr))
+    return false;
+
+  disk.measured = DriveHealth::Healthy;
+  if (data.PredictFailure) addProblem(disk, DriveHealth::Unhealthy, L"failure predicted");
+
+  unsigned long reallocated = 0, pending = 0, uncorrectable = 0;
+  int temperature = -1, airflow = -1, lifeLeft = -1;
+  for (int i = 0; i < 30; ++i) {
+    // id, flags (2), current, worst, raw (6), reserved
+    const unsigned char* attribute = data.VendorSpecific + 2 + i * 12;
+    const unsigned char* raw = attribute + 5;
+    const unsigned long count =
+        raw[0] | (raw[1] << 8) | (raw[2] << 16) | (static_cast<unsigned long>(raw[3]) << 24);
+    switch (attribute[0]) {
+      case 5: reallocated = count; break;
+      case 197: pending = count; break;
+      case 198: uncorrectable = count; break;
+      case 194: temperature = raw[0]; break;
+      case 190: airflow = raw[0]; break;
+      // Remaining life as the normalised value. Only the attributes whose meaning
+      // the makers agree on; it is shown, but never a reason for a warning.
+      case 177:  // Samsung: wear levelling count
+      case 202:  // Micron, Crucial: percent lifetime remaining
+      case 231:  // SSD life left
+        if (lifeLeft < 0) lifeLeft = std::min<int>(attribute[3], 100);
+        break;
+    }
+  }
+  if (temperature <= 0) temperature = airflow;
+  if (temperature > 0 && temperature < 125) disk.temperature = temperature;
+  if (lifeLeft >= 0) disk.lifeUsed = 100 - lifeLeft;
+  if (reallocated) addProblem(disk, DriveHealth::Warning, L"reallocated sectors", reallocated);
+  if (pending) addProblem(disk, DriveHealth::Warning, L"pending sectors", pending);
+  if (uncorrectable) addProblem(disk, DriveHealth::Warning, L"uncorrectable sectors", uncorrectable);
+  return true;
+}
+
+void readTemperature(HANDLE device, Disk& disk) {
+  STORAGE_PROPERTY_QUERY query{};
+  query.PropertyId = StorageDeviceTemperatureProperty;
+  query.QueryType = PropertyStandardQuery;
+  union {
+    STORAGE_TEMPERATURE_DATA_DESCRIPTOR descriptor;
+    unsigned char raw[512];
+  } answer{};
+  DWORD bytes = 0;
+  if (DeviceIoControl(device, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof(query), &answer,
+                      sizeof(answer), &bytes, nullptr) &&
+      answer.descriptor.InfoCount > 0 && answer.descriptor.TemperatureInfo[0].Temperature > 0)
+    disk.temperature = answer.descriptor.TemperatureInfo[0].Temperature;
+}
+
+void readDetails(uint32_t number, Disk& disk) {
+  disk.measured = DriveHealth::Unknown;
+  disk.problem.clear();
+  disk.temperature = -1;
+  disk.lifeUsed = -1;
+
+  wchar_t path[40];
+  swprintf(path, 40, L"\\\\.\\PhysicalDrive%u", number);
+  HANDLE device = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                              0, nullptr);
+  if (device == INVALID_HANDLE_VALUE) return;
+  if (!readNvme(device, disk)) readSmart(device, disk);
+  if (disk.temperature < 0) readTemperature(device, disk);
+  CloseHandle(device);
+}
+
 // ---------------------------------------------------------------- drives
 
-// Sets health and device from the disk, or disks, the volume lies on.
+// Sets health and the rest from the disk the volume lies on; from the worst, if several.
 void readDisks(DriveInfo& drive, const DiskMap& disks) {
   const wchar_t path[] = {L'\\', L'\\', L'.', L'\\', drive.letter, L':', 0};
   HANDLE volume = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -179,9 +321,13 @@ void readDisks(DriveInfo& drive, const DiskMap& disks) {
     for (DWORD i = 0; i < buffer.extents.NumberOfDiskExtents && i < 16; ++i) {
       const auto found = disks.find(buffer.extents.Extents[i].DiskNumber);
       if (found == disks.end()) continue;
-      if (drive.device.empty() || found->second.health > drive.health)
-        drive.device = found->second.name;
-      drive.health = std::max(drive.health, found->second.health);
+      const Disk& disk = found->second;
+      if (!drive.device.empty() && disk.health() <= drive.health) continue;
+      drive.device = disk.name;
+      drive.health = disk.health();
+      drive.problem = disk.problem;
+      drive.temperature = disk.temperature;
+      drive.lifeUsed = disk.lifeUsed;
     }
   }
   CloseHandle(volume);
@@ -284,6 +430,7 @@ DWORD WINAPI worker(void*) {
   DiskMap disks;
   std::vector<DriveInfo> known;
   ULONGLONG healthDue = 0;
+  ULONGLONG detailsDue = 0;
   ULONGLONG networkDue = 0;
   bool asked = true;  // the first round asks everything
   const HANDLE events[] = {s.quit, s.wake};
@@ -298,8 +445,17 @@ DWORD WINAPI worker(void*) {
 
     ULONGLONG now = GetTickCount64();
     if (asked || now >= healthDue) {
-      const bool ok = com && queryHealth(disks);
+      DiskMap fresh;
+      const bool ok = com && queryHealth(fresh);
+      if (ok) {
+        disks.swap(fresh);
+        detailsDue = 0;  // the new entries have none yet
+      }
       healthDue = GetTickCount64() + (ok ? kHealthMs : kHealthRetryMs);
+    }
+    if (asked || GetTickCount64() >= detailsDue) {
+      for (auto& [number, disk] : disks) readDetails(number, disk);
+      detailsDue = GetTickCount64() + kDetailsMs;
     }
     now = GetTickCount64();
     const bool network = asked || now >= networkDue;

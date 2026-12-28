@@ -36,6 +36,7 @@ const int kNoPosition = -100000;
 enum MenuId : UINT {
   IDM_SHOW = 100,
   IDM_DRIVES,
+  IDM_DRIVEDETAILS,
   IDM_TOPMOST,
   IDM_CLICKTHROUGH,
   IDM_PERCORE,
@@ -80,6 +81,7 @@ struct Settings {
   int alertPercent = 85;  // total load that counts as "high"
   int alertSeconds = 20;  // how long it must last
   int drives = 0;         // second window: drives and how full they are
+  int driveDetails = 0;   // its rows show disk model, temperature and wear
   int drivesX = kNoPosition;
   int drivesY = kNoPosition;
 };
@@ -148,6 +150,7 @@ void loadSettings() {
   s.alertPercent = std::clamp(readInt(L"AlertPercent", s.alertPercent), 1, 100);
   s.alertSeconds = std::clamp(readInt(L"AlertSeconds", s.alertSeconds), 1, 3600);
   s.drives = readInt(L"Drives", s.drives) != 0;
+  s.driveDetails = readInt(L"DriveDetails", s.driveDetails) != 0;
   s.drivesX = readInt(L"DrivesX", s.drivesX);
   s.drivesY = readInt(L"DrivesY", s.drivesY);
 }
@@ -168,6 +171,7 @@ void saveSettings() {
   writeInt(L"AlertPercent", s.alertPercent);
   writeInt(L"AlertSeconds", s.alertSeconds);
   writeInt(L"Drives", s.drives);
+  writeInt(L"DriveDetails", s.driveDetails);
   writeInt(L"DrivesX", s.drivesX);
   writeInt(L"DrivesY", s.drivesY);
 }
@@ -323,6 +327,19 @@ const wchar_t* healthName(DriveHealth health) {
   }
 }
 
+// The right-hand text of a row while disk details are shown.
+std::wstring driveDetailText(const DriveInfo& drive) {
+  if (!drive.problem.empty()) return drive.problem;
+  if (drive.health >= DriveHealth::Warning) return healthName(drive.health);
+  std::wstring text;
+  if (drive.temperature >= 0) text = std::to_wstring(drive.temperature) + L" \u00B0C";
+  if (drive.lifeUsed >= 0) {
+    if (!text.empty()) text += L" \u00B7 ";
+    text += std::to_wstring(drive.lifeUsed) + L" % worn";
+  }
+  return text;
+}
+
 // ---------------------------------------------------------------- painting
 
 void paintHistory(HDC dc, const RECT& area, COLORREF accent) {
@@ -446,6 +463,7 @@ void paintDrives(HDC target) {
     DrawTextW(dc, L"Reading drives\u2026", -1, &row, DT_LEFT | format);
   }
 
+  const bool details = g.settings.driveDetails != 0;
   for (const DriveInfo& drive : g.drives) {
     RECT row{pad, y, width - pad, y + rowHeight};
     y += rowPitch;
@@ -454,35 +472,47 @@ void paintDrives(HDC target) {
     RECT strip{row.left, row.top, row.left + dscale(3), row.bottom};
     fillRect(dc, strip, healthColour(drive.health));
 
-    // How full: a bar on a track.
+    // A bar on a track: how full the drive is, or with details how worn the disk.
     RECT track{strip.right + dscale(2), row.top, row.right, row.bottom};
     fillRect(dc, track, kPanel);
-    if (drive.available && drive.total > 0) {
-      const double full =
-          100.0 * static_cast<double>(drive.total - std::min(drive.free, drive.total)) /
-          static_cast<double>(drive.total);
+    double level = -1;
+    if (details)
+      level = drive.lifeUsed;
+    else if (drive.available && drive.total > 0)
+      level = 100.0 * static_cast<double>(drive.total - std::min(drive.free, drive.total)) /
+              static_cast<double>(drive.total);
+    if (level >= 0) {
       RECT bar = track;
-      bar.right = track.left + static_cast<int>((track.right - track.left) * full / 100.0 + 0.5);
-      if (bar.right > bar.left) fillRect(dc, bar, blend(fullColour(full), kBackground, 0.38));
+      bar.right = track.left + static_cast<int>((track.right - track.left) * level / 100.0 + 0.5);
+      if (bar.right > bar.left) fillRect(dc, bar, blend(fullColour(level), kBackground, 0.38));
     }
 
-    wchar_t text[64];
-    if (drive.available) {
+    const bool unwell = drive.health >= DriveHealth::Warning;
+    std::wstring text;
+    if (!drive.available) {
+      text = L"offline";
+    } else if (details) {
+      text = driveDetailText(drive);
+    } else {
       wchar_t amount[32];
       formatBytes(amount, 32, drive.free);
-      swprintf(text, 64, L"%ls free", amount);
-    } else {
-      wcscpy(text, L"offline");
+      text = std::wstring(amount) + L" free";
     }
-    RECT value{row.right - dscale(88), row.top, row.right - dscale(5), row.bottom};
-    SetTextColor(dc, drive.available ? kText : kTextDim);
-    DrawTextW(dc, text, -1, &value, DT_RIGHT | format);
+    SIZE extent{};
+    GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &extent);
+    const int widest = (track.right - track.left) * 6 / 10;  // leave room for the name
+    RECT value{row.right - dscale(5) - std::min<int>(extent.cx, widest), row.top,
+               row.right - dscale(5), row.bottom};
+    SetTextColor(dc, !drive.available ? kTextDim
+                                      : (details && unwell ? healthColour(drive.health) : kText));
+    DrawTextW(dc, text.c_str(), -1, &value, DT_RIGHT | DT_END_ELLIPSIS | format);
 
+    const std::wstring& what = details && !drive.device.empty() ? drive.device : drive.label;
     std::wstring label{drive.letter, L':'};
-    if (!drive.label.empty()) label += L"  " + drive.label;
-    if (drive.health >= DriveHealth::Warning)
-      SetTextColor(dc, healthColour(drive.health));  // the name too: the strip is small
-    RECT name{track.left + dscale(5), row.top, value.left - dscale(4), row.bottom};
+    if (!what.empty()) label += L"  " + what;
+    SetTextColor(dc, unwell ? healthColour(drive.health)  // the name too: the strip is small
+                            : (drive.available ? kText : kTextDim));
+    RECT name{track.left + dscale(5), row.top, value.left - dscale(6), row.bottom};
     DrawTextW(dc, label.c_str(), -1, &name, DT_LEFT | DT_END_ELLIPSIS | format);
   }
 
@@ -744,6 +774,7 @@ void checkDriveHealth() {
     if (drive.health >= DriveHealth::Warning && drive.health != g.healthSeen[index]) {
       if (!info.empty()) info += L"\n";
       info += std::wstring{drive.letter, L':', L' '} + healthName(drive.health);
+      if (!drive.problem.empty()) info += L", " + drive.problem;
       if (!drive.device.empty()) info += L" (" + drive.device + L")";
     }
     g.healthSeen[index] = drive.health;
@@ -792,6 +823,10 @@ void onCommand(UINT id) {
         break;
       case IDM_DRIVES:
         setDrives(!s.drives);
+        break;
+      case IDM_DRIVEDETAILS:
+        s.driveDetails = !s.driveDetails;
+        InvalidateRect(g.hwndDrives, nullptr, FALSE);
         break;
       case IDM_TOPMOST:
         s.topmost = !s.topmost;
@@ -859,6 +894,7 @@ void showMenu() {
   HMENU menu = CreatePopupMenu();
   AppendMenuW(menu, checked(s.visible), IDM_SHOW, L"Show widget");
   AppendMenuW(menu, checked(s.drives), IDM_DRIVES, L"Show drives");
+  AppendMenuW(menu, checked(s.driveDetails), IDM_DRIVEDETAILS, L"Show disk details");
   AppendMenuW(menu, checked(s.topmost), IDM_TOPMOST, L"Always on top");
   AppendMenuW(menu, checked(s.clickThrough), IDM_CLICKTHROUGH, L"Click-through");
   AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(opacity), L"Opacity");
@@ -887,7 +923,8 @@ void showMenu() {
 
 // ---------------------------------------------------------------- window procedures
 
-// The drives window: drag to move, double click on a row to open the drive.
+// The drives window: drag to move, click on a row for the disk details,
+// double click on a row to open the drive.
 LRESULT CALLBACK drivesProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
   switch (message) {
     case WM_PAINT: {
@@ -923,6 +960,7 @@ LRESULT CALLBACK drivesProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       if (g.drivesPressed) {
         g.drivesPressed = false;
         ReleaseCapture();
+        if (driveAt(GET_Y_LPARAM(lParam))) onCommand(IDM_DRIVEDETAILS);
       }
       return 0;
 
@@ -932,6 +970,7 @@ LRESULT CALLBACK drivesProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
     case WM_LBUTTONDBLCLK:
       if (const DriveInfo* drive = driveAt(GET_Y_LPARAM(lParam))) {
+        onCommand(IDM_DRIVEDETAILS);  // undo what the first of the two clicks switched
         const wchar_t root[] = {drive->letter, L':', L'\\', 0};
         ShellExecuteW(nullptr, L"open", root, nullptr, nullptr, SW_SHOWNORMAL);
       }
