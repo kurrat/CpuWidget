@@ -1,7 +1,9 @@
 // CpuWidget — tray icon + desktop widget showing CPU load and the busiest
-// processes, grouped by name. Window, painting, tray, menu and settings.
+// processes, grouped by name, and a second window with the drives and how full
+// they are. Windows, painting, tray, menu and settings.
 
 #include <windows.h>
+#include <dbt.h>
 #include <dwmapi.h>
 #include <shellapi.h>
 #include <windowsx.h>
@@ -12,23 +14,28 @@
 #include <cwchar>
 #include <deque>
 #include <string>
+#include <vector>
 
 #include "Descriptions.h"
+#include "Drives.h"
 #include "Sampler.h"
 #include "resource.h"
 
 namespace {
 
 const wchar_t kClassName[] = L"CpuWidgetWindow";
+const wchar_t kDrivesClassName[] = L"CpuWidgetDrives";
 const wchar_t kAppName[] = L"CpuWidget";
 const wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const UINT kTrayMessage = WM_APP + 1;
+const UINT kDrivesMessage = WM_APP + 2;  // the drive monitor has a new list
 const UINT_PTR kTimerId = 1;
 const size_t kHistory = 60;
 const int kNoPosition = -100000;
 
 enum MenuId : UINT {
   IDM_SHOW = 100,
+  IDM_DRIVES,
   IDM_TOPMOST,
   IDM_CLICKTHROUGH,
   IDM_PERCORE,
@@ -72,6 +79,9 @@ struct Settings {
   int notify = 0;         // tray notification on sustained load
   int alertPercent = 85;  // total load that counts as "high"
   int alertSeconds = 20;  // how long it must last
+  int drives = 0;         // second window: drives and how full they are
+  int drivesX = kNoPosition;
+  int drivesY = kNoPosition;
 };
 
 struct App {
@@ -97,6 +107,15 @@ struct App {
 
   bool pressed = false;  // left button went down on the widget and has not moved far
   POINT pressPoint{};
+
+  // The drives window. It can sit on another monitor, so it has its own DPI and font.
+  HWND hwndDrives = nullptr;
+  UINT drivesDpi = 96;
+  HFONT fontDrives = nullptr;
+  std::vector<DriveInfo> drives;
+  DriveHealth healthSeen[26] = {};  // per letter, what a notification last reported
+  bool drivesPressed = false;
+  POINT drivesPressPoint{};
 };
 
 App g;
@@ -128,6 +147,9 @@ void loadSettings() {
   s.notify = readInt(L"Notify", s.notify) != 0;
   s.alertPercent = std::clamp(readInt(L"AlertPercent", s.alertPercent), 1, 100);
   s.alertSeconds = std::clamp(readInt(L"AlertSeconds", s.alertSeconds), 1, 3600);
+  s.drives = readInt(L"Drives", s.drives) != 0;
+  s.drivesX = readInt(L"DrivesX", s.drivesX);
+  s.drivesY = readInt(L"DrivesY", s.drivesY);
 }
 
 void saveSettings() {
@@ -145,6 +167,9 @@ void saveSettings() {
   writeInt(L"Notify", s.notify);
   writeInt(L"AlertPercent", s.alertPercent);
   writeInt(L"AlertSeconds", s.alertSeconds);
+  writeInt(L"Drives", s.drives);
+  writeInt(L"DrivesX", s.drivesX);
+  writeInt(L"DrivesY", s.drivesY);
 }
 
 bool autostartEnabled() {
@@ -173,6 +198,9 @@ void setAutostart(bool enable) {
 // ---------------------------------------------------------------- helpers
 
 int scale(int dip) { return MulDiv(dip, static_cast<int>(g.dpi), 96); }
+
+// The same for the drives window.
+int dscale(int dip) { return MulDiv(dip, static_cast<int>(g.drivesDpi), 96); }
 
 COLORREF blend(COLORREF a, COLORREF b, double amountOfA) {
   auto mix = [&](int ca, int cb) {
@@ -218,15 +246,22 @@ std::wstring groupLabel(const ProcGroup& group, bool described = false) {
   return label;
 }
 
+HFONT makeFont(int pixels, int weight) {
+  return CreateFontW(-pixels, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                     OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
+                     L"Segoe UI");
+}
+
 void createFonts() {
   if (g.fontBig) DeleteObject(g.fontBig);
   if (g.fontText) DeleteObject(g.fontText);
-  g.fontBig = CreateFontW(-scale(26), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                          OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                          DEFAULT_PITCH, L"Segoe UI");
-  g.fontText = CreateFontW(-scale(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                           DEFAULT_PITCH, L"Segoe UI");
+  g.fontBig = makeFont(scale(26), FW_SEMIBOLD);
+  g.fontText = makeFont(scale(13), FW_NORMAL);
+}
+
+void createDrivesFont() {
+  if (g.fontDrives) DeleteObject(g.fontDrives);
+  g.fontDrives = makeFont(dscale(13), FW_NORMAL);
 }
 
 int rowsTop() { return scale(10) + scale(42); }
@@ -234,6 +269,58 @@ int rowsTop() { return scale(10) + scale(42); }
 SIZE widgetSize() {
   const int pad = scale(10);
   return SIZE{scale(236), pad + scale(42) + g.settings.rows * scale(20) + pad - scale(2)};
+}
+
+// The drives window: as wide as the widget, one row per drive.
+SIZE drivesSize() {
+  const int rows = std::max<int>(1, static_cast<int>(g.drives.size()));
+  return SIZE{dscale(236), dscale(10) + rows * dscale(20) + dscale(10) - dscale(2)};
+}
+
+// The drive whose row is at this height of the drives window, or null.
+const DriveInfo* driveAt(int y) {
+  const int offset = y - dscale(10);
+  if (offset < 0) return nullptr;
+  const size_t index = static_cast<size_t>(offset / dscale(20));
+  return index < g.drives.size() ? &g.drives[index] : nullptr;
+}
+
+// Sizes as Explorer shows them: 1 GB is 1024 MB.
+void formatBytes(wchar_t* out, size_t size, uint64_t bytes) {
+  const double mb = static_cast<double>(bytes) / (1024.0 * 1024.0);
+  if (mb < 1000.0) {
+    swprintf(out, size, L"%.0f MB", mb);
+  } else if (mb < 1000.0 * 1024.0) {
+    const double gb = mb / 1024.0;
+    swprintf(out, size, gb < 9.95 ? L"%.1f GB" : L"%.0f GB", gb);
+  } else {
+    const double tb = mb / (1024.0 * 1024.0);
+    swprintf(out, size, tb < 9.995 ? L"%.2f TB" : L"%.1f TB", tb);
+  }
+}
+
+COLORREF fullColour(double percent) {
+  if (percent >= 90) return kHot;  // where Explorer turns its bar red
+  if (percent >= 75) return kBusy;
+  return kCalm;
+}
+
+COLORREF healthColour(DriveHealth health) {
+  switch (health) {
+    case DriveHealth::Healthy: return kCalm;
+    case DriveHealth::Warning: return kBusy;
+    case DriveHealth::Unhealthy: return kHot;
+    default: return kFrame;
+  }
+}
+
+const wchar_t* healthName(DriveHealth health) {
+  switch (health) {
+    case DriveHealth::Healthy: return L"Healthy";
+    case DriveHealth::Warning: return L"Warning";
+    case DriveHealth::Unhealthy: return L"Unhealthy";
+    default: return L"Unknown";
+  }
 }
 
 // ---------------------------------------------------------------- painting
@@ -322,6 +409,81 @@ void paint(HDC target) {
     RECT name{row.left + scale(5), row.top, value.left - scale(4), row.bottom};
     DrawTextW(dc, label.c_str(), -1, &name,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+  }
+
+  BitBlt(target, 0, 0, width, height, dc, 0, 0, SRCCOPY);
+  SelectObject(dc, oldFont);
+  SelectObject(dc, oldBitmap);
+  DeleteObject(bitmap);
+  DeleteDC(dc);
+}
+
+void paintDrives(HDC target) {
+  RECT client;
+  GetClientRect(g.hwndDrives, &client);
+  const int width = client.right;
+  const int height = client.bottom;
+
+  HDC dc = CreateCompatibleDC(target);
+  HBITMAP bitmap = CreateCompatibleBitmap(target, width, height);
+  HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
+  SetBkMode(dc, TRANSPARENT);
+
+  fillRect(dc, client, kBackground);
+  SetDCBrushColor(dc, kFrame);
+  FrameRect(dc, &client, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+
+  HGDIOBJ oldFont = SelectObject(dc, g.fontDrives);
+  const int pad = dscale(10);
+  const int rowPitch = dscale(20);
+  const int rowHeight = dscale(18);
+  const UINT format = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+  int y = pad;
+
+  if (g.drives.empty()) {
+    RECT row{pad, y, width - pad, y + rowHeight};
+    SetTextColor(dc, kTextDim);
+    DrawTextW(dc, L"Reading drives\u2026", -1, &row, DT_LEFT | format);
+  }
+
+  for (const DriveInfo& drive : g.drives) {
+    RECT row{pad, y, width - pad, y + rowHeight};
+    y += rowPitch;
+
+    // Health: a strip at the left end of the row.
+    RECT strip{row.left, row.top, row.left + dscale(3), row.bottom};
+    fillRect(dc, strip, healthColour(drive.health));
+
+    // How full: a bar on a track.
+    RECT track{strip.right + dscale(2), row.top, row.right, row.bottom};
+    fillRect(dc, track, kPanel);
+    if (drive.available && drive.total > 0) {
+      const double full =
+          100.0 * static_cast<double>(drive.total - std::min(drive.free, drive.total)) /
+          static_cast<double>(drive.total);
+      RECT bar = track;
+      bar.right = track.left + static_cast<int>((track.right - track.left) * full / 100.0 + 0.5);
+      if (bar.right > bar.left) fillRect(dc, bar, blend(fullColour(full), kBackground, 0.38));
+    }
+
+    wchar_t text[64];
+    if (drive.available) {
+      wchar_t amount[32];
+      formatBytes(amount, 32, drive.free);
+      swprintf(text, 64, L"%ls free", amount);
+    } else {
+      wcscpy(text, L"offline");
+    }
+    RECT value{row.right - dscale(88), row.top, row.right - dscale(5), row.bottom};
+    SetTextColor(dc, drive.available ? kText : kTextDim);
+    DrawTextW(dc, text, -1, &value, DT_RIGHT | format);
+
+    std::wstring label{drive.letter, L':'};
+    if (!drive.label.empty()) label += L"  " + drive.label;
+    if (drive.health >= DriveHealth::Warning)
+      SetTextColor(dc, healthColour(drive.health));  // the name too: the strip is small
+    RECT name{track.left + dscale(5), row.top, value.left - dscale(4), row.bottom};
+    DrawTextW(dc, label.c_str(), -1, &name, DT_LEFT | DT_END_ELLIPSIS | format);
   }
 
   BitBlt(target, 0, 0, width, height, dc, 0, 0, SRCCOPY);
@@ -426,13 +588,17 @@ void removeTray() {
   g.trayIcon = nullptr;
 }
 
-void showNotification() {
+void showBalloon(const wchar_t* title, const std::wstring& info) {
   NOTIFYICONDATAW data;
   fillTrayData(data);
   data.uFlags |= NIF_INFO;
   data.dwInfoFlags = NIIF_WARNING;
-  wcscpy(data.szInfoTitle, L"High CPU load");
+  wcsncpy(data.szInfoTitle, title, ARRAYSIZE(data.szInfoTitle) - 1);
+  wcsncpy(data.szInfo, info.c_str(), ARRAYSIZE(data.szInfo) - 1);
+  Shell_NotifyIconW(NIM_MODIFY, &data);
+}
 
+void showNotification() {
   wchar_t message[200];
   swprintf(message, 200, L"CPU at %.0f%% for %d s.", g.sample.total, g.settings.alertSeconds);
   std::wstring info = message;
@@ -441,21 +607,26 @@ void showNotification() {
     formatPercent(value, 24, g.sample.groups[0].percent);
     info += L" Busiest: " + groupLabel(g.sample.groups[0]) + L" (" + value + L").";
   }
-  wcsncpy(data.szInfo, info.c_str(), ARRAYSIZE(data.szInfo) - 1);
-  Shell_NotifyIconW(NIM_MODIFY, &data);
+  showBalloon(L"High CPU load", info);
 }
 
 // ---------------------------------------------------------------- window state
 
-void applyWindowStyle() {
+void applyWindowStyle(HWND hwnd) {
   const Settings& s = g.settings;
-  LONG_PTR ex = GetWindowLongPtrW(g.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST;
+  LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST;
   ex |= WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE;
   if (s.clickThrough) ex |= WS_EX_TRANSPARENT;
-  SetWindowLongPtrW(g.hwnd, GWL_EXSTYLE, ex);
-  SetLayeredWindowAttributes(g.hwnd, 0, static_cast<BYTE>(s.opacity * 255 / 100), LWA_ALPHA);
-  SetWindowPos(g.hwnd, s.topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+  SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+  SetLayeredWindowAttributes(hwnd, 0, static_cast<BYTE>(s.opacity * 255 / 100), LWA_ALPHA);
+  SetWindowPos(hwnd, s.topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+// Both windows share always on top, click-through and opacity.
+void applyWindowStyle() {
+  applyWindowStyle(g.hwnd);
+  applyWindowStyle(g.hwndDrives);
 }
 
 void placeDefault() {
@@ -480,10 +651,48 @@ void layoutWindow() {
   InvalidateRect(g.hwnd, nullptr, FALSE);
 }
 
+// Below the widget, or above it where there is no room below.
+void placeDrivesDefault() {
+  const SIZE widget = widgetSize();
+  const SIZE size = drivesSize();
+  g.settings.drivesX = g.settings.x;
+  g.settings.drivesY = g.settings.y + widget.cy + scale(8);
+
+  MONITORINFO info{};
+  info.cbSize = sizeof(info);
+  const POINT corner{g.settings.x, g.settings.y};
+  if (GetMonitorInfoW(MonitorFromPoint(corner, MONITOR_DEFAULTTONEAREST), &info) &&
+      g.settings.drivesY + size.cy > info.rcWork.bottom &&
+      g.settings.y - size.cy - scale(8) >= info.rcWork.top)
+    g.settings.drivesY = g.settings.y - size.cy - scale(8);
+}
+
+void ensureDrivesOnScreen() {
+  const SIZE size = drivesSize();
+  RECT rc{g.settings.drivesX, g.settings.drivesY, g.settings.drivesX + size.cx,
+          g.settings.drivesY + size.cy};
+  if (g.settings.drivesX == kNoPosition || !MonitorFromRect(&rc, MONITOR_DEFAULTTONULL))
+    placeDrivesDefault();
+}
+
+void layoutDrives() {
+  const SIZE size = drivesSize();
+  SetWindowPos(g.hwndDrives, nullptr, g.settings.drivesX, g.settings.drivesY, size.cx, size.cy,
+               SWP_NOZORDER | SWP_NOACTIVATE);
+  InvalidateRect(g.hwndDrives, nullptr, FALSE);
+}
+
+// Shows or hides both windows as the settings say.
+void showWindows() {
+  const Settings& s = g.settings;
+  ShowWindow(g.hwnd, s.visible ? SW_SHOWNOACTIVATE : SW_HIDE);
+  ShowWindow(g.hwndDrives, s.visible && s.drives ? SW_SHOWNOACTIVATE : SW_HIDE);
+  if (s.visible) applyWindowStyle();
+}
+
 void setVisible(bool visible) {
   g.settings.visible = visible;
-  ShowWindow(g.hwnd, visible ? SW_SHOWNOACTIVATE : SW_HIDE);
-  if (visible) applyWindowStyle();
+  showWindows();
 }
 
 void restartTimer() { SetTimer(g.hwnd, kTimerId, static_cast<UINT>(g.settings.intervalMs), nullptr); }
@@ -517,6 +726,52 @@ void tick() {
   if (g.settings.visible) InvalidateRect(g.hwnd, nullptr, FALSE);
 }
 
+// ---------------------------------------------------------------- drives
+
+// Called on the monitor's thread.
+void drivesChanged() { PostMessageW(g.hwnd, kDrivesMessage, 0, 0); }
+
+// A notification when Windows starts to report a drive as not healthy, also
+// while the windows are hidden. Once per drive and state.
+void checkDriveHealth() {
+  bool present[26] = {};
+  std::wstring info;
+  for (const DriveInfo& drive : g.drives) {
+    const int index = drive.letter - L'A';
+    if (index < 0 || index >= 26) continue;
+    present[index] = true;
+    if (drive.health == DriveHealth::Unknown) continue;  // a query failed: keep what was seen
+    if (drive.health >= DriveHealth::Warning && drive.health != g.healthSeen[index]) {
+      if (!info.empty()) info += L"\n";
+      info += std::wstring{drive.letter, L':', L' '} + healthName(drive.health);
+      if (!drive.device.empty()) info += L" (" + drive.device + L")";
+    }
+    g.healthSeen[index] = drive.health;
+  }
+  for (int i = 0; i < 26; ++i)
+    if (!present[i]) g.healthSeen[i] = DriveHealth::Unknown;
+  if (!info.empty()) showBalloon(L"Drive health", info);
+}
+
+void onDrivesChanged() {
+  if (!g.settings.drives) return;
+  g.drives = currentDrives();
+  checkDriveHealth();
+  layoutDrives();  // the number of rows may have changed
+}
+
+void setDrives(bool on) {
+  g.settings.drives = on;
+  if (on) {
+    g.settings.visible = 1;
+    startDriveMonitor(drivesChanged);
+    onDrivesChanged();  // what it knew before it was paused
+  } else {
+    stopDriveMonitor();
+  }
+  showWindows();
+}
+
 // ---------------------------------------------------------------- menu
 
 void onCommand(UINT id) {
@@ -534,6 +789,9 @@ void onCommand(UINT id) {
     switch (id) {
       case IDM_SHOW:
         setVisible(!s.visible);
+        break;
+      case IDM_DRIVES:
+        setDrives(!s.drives);
         break;
       case IDM_TOPMOST:
         s.topmost = !s.topmost;
@@ -563,6 +821,8 @@ void onCommand(UINT id) {
       case IDM_RESETPOS:
         placeDefault();
         layoutWindow();
+        placeDrivesDefault();
+        layoutDrives();
         if (!s.visible) setVisible(true);
         break;
       case IDM_EXIT:
@@ -598,6 +858,7 @@ void showMenu() {
 
   HMENU menu = CreatePopupMenu();
   AppendMenuW(menu, checked(s.visible), IDM_SHOW, L"Show widget");
+  AppendMenuW(menu, checked(s.drives), IDM_DRIVES, L"Show drives");
   AppendMenuW(menu, checked(s.topmost), IDM_TOPMOST, L"Always on top");
   AppendMenuW(menu, checked(s.clickThrough), IDM_CLICKTHROUGH, L"Click-through");
   AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(opacity), L"Opacity");
@@ -624,7 +885,86 @@ void showMenu() {
   if (id) onCommand(id);
 }
 
-// ---------------------------------------------------------------- window procedure
+// ---------------------------------------------------------------- window procedures
+
+// The drives window: drag to move, double click on a row to open the drive.
+LRESULT CALLBACK drivesProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+  switch (message) {
+    case WM_PAINT: {
+      PAINTSTRUCT ps;
+      HDC dc = BeginPaint(hwnd, &ps);
+      paintDrives(dc);
+      EndPaint(hwnd, &ps);
+      return 0;
+    }
+
+    case WM_ERASEBKGND:
+      return 1;
+
+    case WM_LBUTTONDOWN:
+      g.drivesPressed = true;
+      g.drivesPressPoint = POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+      SetCapture(hwnd);
+      return 0;
+
+    case WM_MOUSEMOVE:
+      if (g.drivesPressed) {
+        const int dx = GET_X_LPARAM(lParam) - g.drivesPressPoint.x;
+        const int dy = GET_Y_LPARAM(lParam) - g.drivesPressPoint.y;
+        if (abs(dx) > GetSystemMetrics(SM_CXDRAG) || abs(dy) > GetSystemMetrics(SM_CYDRAG)) {
+          g.drivesPressed = false;
+          ReleaseCapture();
+          SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+        }
+      }
+      return 0;
+
+    case WM_LBUTTONUP:
+      if (g.drivesPressed) {
+        g.drivesPressed = false;
+        ReleaseCapture();
+      }
+      return 0;
+
+    case WM_CAPTURECHANGED:
+      g.drivesPressed = false;
+      return 0;
+
+    case WM_LBUTTONDBLCLK:
+      if (const DriveInfo* drive = driveAt(GET_Y_LPARAM(lParam))) {
+        const wchar_t root[] = {drive->letter, L':', L'\\', 0};
+        ShellExecuteW(nullptr, L"open", root, nullptr, nullptr, SW_SHOWNORMAL);
+      }
+      return 0;
+
+    case WM_RBUTTONUP:
+      showMenu();
+      return 0;
+
+    case WM_EXITSIZEMOVE: {
+      RECT rc;
+      GetWindowRect(hwnd, &rc);
+      g.settings.drivesX = rc.left;
+      g.settings.drivesY = rc.top;
+      saveSettings();
+      return 0;
+    }
+
+    case WM_DPICHANGED: {
+      g.drivesDpi = HIWORD(wParam);
+      createDrivesFont();
+      const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
+      g.settings.drivesX = suggested->left;
+      g.settings.drivesY = suggested->top;
+      layoutDrives();
+      return 0;
+    }
+
+    case WM_CLOSE:
+      return 0;  // it goes with the main window
+  }
+  return DefWindowProcW(hwnd, message, wParam, lParam);
+}
 
 LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
   if (message == g.taskbarCreated && g.taskbarCreated != 0) {
@@ -717,7 +1057,17 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_DISPLAYCHANGE:
       ensureOnScreen();
       layoutWindow();
+      ensureDrivesOnScreen();
+      layoutDrives();
       return 0;
+
+    case kDrivesMessage:
+      onDrivesChanged();
+      return 0;
+
+    case WM_DEVICECHANGE:  // a stick was plugged in, a network drive mapped, ...
+      if (wParam == DBT_DEVICEARRIVAL || wParam == DBT_DEVICEREMOVECOMPLETE) refreshDrives();
+      return TRUE;
 
     case kTrayMessage:
       switch (LOWORD(lParam)) {
@@ -737,6 +1087,8 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
     case WM_DESTROY:
       KillTimer(hwnd, kTimerId);
+      stopDriveMonitor(true);
+      DestroyWindow(g.hwndDrives);
       saveSettings();
       removeTray();
       PostQuitMessage(0);
@@ -770,16 +1122,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_APP));
   wc.lpszClassName = kClassName;
   if (!RegisterClassExW(&wc)) return 1;
+  wc.lpfnWndProc = drivesProc;
+  wc.lpszClassName = kDrivesClassName;
+  if (!RegisterClassExW(&wc)) return 1;
 
   g.taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
   g.hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE, kClassName,
                            kAppName, WS_POPUP, 0, 0, 100, 100, nullptr, nullptr, instance, nullptr);
-  if (!g.hwnd) return 1;
+  g.hwndDrives = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+                                 kDrivesClassName, L"CpuWidget drives", WS_POPUP, 0, 0, 100, 100,
+                                 nullptr, nullptr, instance, nullptr);
+  if (!g.hwnd || !g.hwndDrives) return 1;
 
   // Rounded corners on Windows 11; ignored on Windows 10.
   const DWORD roundCorners = 2;  // DWMWCP_ROUND
-  DwmSetWindowAttribute(g.hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &roundCorners,
-                        sizeof(roundCorners));
+  for (HWND hwnd : {g.hwnd, g.hwndDrives})
+    DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &roundCorners,
+                          sizeof(roundCorners));
 
   ensureOnScreen();  // needs a first guess of the DPI: 96
   SetWindowPos(g.hwnd, nullptr, g.settings.x, g.settings.y, 0, 0,
@@ -788,13 +1147,22 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   createFonts();
   ensureOnScreen();
   layoutWindow();
+
+  ensureDrivesOnScreen();  // the same steps for the drives window
+  SetWindowPos(g.hwndDrives, nullptr, g.settings.drivesX, g.settings.drivesY, 0, 0,
+               SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+  g.drivesDpi = GetDpiForWindow(g.hwndDrives);
+  createDrivesFont();
+  ensureDrivesOnScreen();
+  layoutDrives();
   applyWindowStyle();
 
   Sample ignored;
   g.sampler.sample(ignored);  // first snapshot: later ones are compared with it
   updateTray(true);
   restartTimer();
-  if (g.settings.visible) ShowWindow(g.hwnd, SW_SHOWNOACTIVATE);
+  if (g.settings.drives) startDriveMonitor(drivesChanged);
+  showWindows();
 
   MSG msg;
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -804,6 +1172,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
   if (g.fontBig) DeleteObject(g.fontBig);
   if (g.fontText) DeleteObject(g.fontText);
+  if (g.fontDrives) DeleteObject(g.fontDrives);
   if (mutex) CloseHandle(mutex);
   return 0;
 }

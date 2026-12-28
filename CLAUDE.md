@@ -12,7 +12,7 @@ for behaviour and limits, `PLAN.md` for scope and later ideas.
 
 ## Rules
 - Keep it one small exe: no third-party libraries, no extra DLLs.
-- `Sampler` has no UI code; `main.cpp` does no measuring.
+- `Sampler` and `Drives` have no UI code; `main.cpp` does no measuring.
 - Own CPU use matters: nothing per process that needs a handle or a second system call per tick.
 - New settings go into the `Settings` struct, `loadSettings` and `saveSettings`, and into `ReadMe.md`.
 - Update `ReadMe.md` in the same session as a change in behaviour.

@@ -20,6 +20,7 @@ add_executable(CpuWidget WIN32
   src/main.cpp
   src/Sampler.cpp
   src/Descriptions.cpp
+  src/Drives.cpp
   src/CpuWidget.rc
 )
 
@@ -59,6 +60,10 @@ target_link_libraries(CpuWidget PRIVATE
   shell32   # tray icon
   advapi32  # autostart registry value
   version   # file descriptions
+  mpr       # share behind a network drive
+  ole32     # COM, for the health query
+  oleaut32
+  wbemuuid  # WMI
   user32
   gdi32
 )
