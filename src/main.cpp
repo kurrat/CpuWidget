@@ -20,6 +20,7 @@
 #include "Drives.h"
 #include "Sampler.h"
 #include "resource.h"
+#include "version.h"
 
 namespace {
 
@@ -892,6 +893,8 @@ void showMenu() {
   }
 
   HMENU menu = CreatePopupMenu();
+  AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"CpuWidget " CPUWIDGET_VERSION);
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, checked(s.visible), IDM_SHOW, L"Show widget");
   AppendMenuW(menu, checked(s.drives), IDM_DRIVES, L"Show drives");
   AppendMenuW(menu, checked(s.driveDetails), IDM_DRIVEDETAILS, L"Show disk details");

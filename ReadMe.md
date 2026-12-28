@@ -35,6 +35,7 @@ one row per group with its share. The tray icon is a bar as high as the load.
 Colours: green below 60 %, amber from 60 %, red from 85 %.
 
 ### Menu
+- The first line shows the version.
 - **Show widget**, **Always on top**, **Opacity**. They apply to both windows.
 - **Show drives**: the drives window (see below). Off by default.
 - **Show disk details**: the rows of the drives window show the disk instead of
@@ -109,6 +110,10 @@ first; Windows locks the exe while it runs.
 
 `tools\make_icon.ps1` regenerates `src\app.ico`.
 
+The version is set once, in `project(CpuWidget VERSION ...)` in `CMakeLists.txt`.
+CMake writes it into a generated `version.h`, which feeds the version info of the
+exe and the first line of the menu.
+
 ## How it measures
 - Once per refresh, `NtQuerySystemInformation(SystemProcessInformation)` returns
   every process with its CPU time. The widget compares this with the previous
@@ -150,5 +155,6 @@ first; Windows locks the exe while it runs.
 | `src/Drives.h`, `.cpp` | Free space and health of the drives, on its own thread; no UI |
 | `src/main.cpp` | Windows, painting, tray, menu, settings |
 | `src/CpuWidget.rc`, `app.manifest`, `app.ico` | Version info, DPI awareness, icon |
+| `src/version.h.in` | Template for the generated `version.h` |
 | `tools/make_icon.ps1` | Draws the icon |
 | `PLAN.md` | Scope of version 1.0 and ideas for later |

@@ -1,13 +1,14 @@
 #include <winver.h>
 #include "resource.h"
+#include "version.h"
 
 IDI_APP ICON "app.ico"
 
 1 24 "app.manifest"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 1,0,0,0
-PRODUCTVERSION 1,0,0,0
+FILEVERSION CPUWIDGET_VERSION_MAJOR,CPUWIDGET_VERSION_MINOR,CPUWIDGET_VERSION_PATCH,0
+PRODUCTVERSION CPUWIDGET_VERSION_MAJOR,CPUWIDGET_VERSION_MINOR,CPUWIDGET_VERSION_PATCH,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS VOS_NT_WINDOWS32
@@ -19,11 +20,12 @@ BEGIN
     BLOCK "040904b0"
     BEGIN
       VALUE "FileDescription", "CpuWidget - CPU load and busiest processes"
-      VALUE "FileVersion", "1.0.0"
+      VALUE "FileVersion", CPUWIDGET_VERSION
       VALUE "InternalName", "CpuWidget"
+      VALUE "LegalCopyright", "Copyright (C) 2026 Roger Kurrat"
       VALUE "OriginalFilename", "CpuWidget.exe"
       VALUE "ProductName", "CpuWidget"
-      VALUE "ProductVersion", "1.0.0"
+      VALUE "ProductVersion", CPUWIDGET_VERSION
     END
   END
   BLOCK "VarFileInfo"

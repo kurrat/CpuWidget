@@ -1,0 +1,9 @@
+#pragma once
+
+// Generated from version.h.in by CMake. The version is set in CMakeLists.txt, project().
+// Plain defines only: the resource compiler reads this file too.
+
+#define CPUWIDGET_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
+#define CPUWIDGET_VERSION_MINOR @PROJECT_VERSION_MINOR@
+#define CPUWIDGET_VERSION_PATCH @PROJECT_VERSION_PATCH@
+#define CPUWIDGET_VERSION "@PROJECT_VERSION@"
