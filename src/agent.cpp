@@ -28,7 +28,8 @@ const DWORD kIntervalMs = 1000;
 const size_t kGroups = 12;  // the most rows a widget shows
 
 int g_port = kWirePort;
-std::wstring g_allow = L"LocalSubnet";
+std::wstring g_allow = L"LocalSubnet";     // who may connect, as given
+std::wstring g_firewall = L"LocalSubnet";  // the same as a firewall rule takes it
 HANDLE g_stop = nullptr;
 SERVICE_STATUS_HANDLE g_statusHandle = nullptr;
 
@@ -72,15 +73,17 @@ int usage() {
       L"      firewall, and starts it. Needs a prompt run as administrator.\n"
       L"  CpuWidgetAgent uninstall\n"
       L"      Stops and removes the service and the firewall rule.\n"
-      L"  CpuWidgetAgent run [--port N]\n"
+      L"  CpuWidgetAgent run [--port N] [--allow ADDRESSES]\n"
       L"      Runs here until Ctrl+C, for a try without a service.\n"
       L"\n"
       L"  --port N           TCP port to listen on. Default " +
       std::to_wstring(kWirePort) +
       L".\n"
-      L"  --allow ADDRESSES  Who may connect, for the firewall rule: addresses, ranges\n"
-      L"                     or subnets separated by commas (192.168.1.20,10.0.0.0/8),\n"
-      L"                     or \"any\". Default: LocalSubnet, the PC's own networks.");
+      L"  --allow ADDRESSES  Who may connect; everyone else is turned away, by the agent\n"
+      L"                     and by the firewall rule. Entries separated by commas:\n"
+      L"                     IP addresses, subnets (10.0.0.0/8), names of PCs,\n"
+      L"                     LocalSubnet (the networks this PC is in) or any.\n"
+      L"                     Default: LocalSubnet. Example: --allow 192.168.1.20,desk");
   return 2;
 }
 
@@ -94,7 +97,7 @@ int serve() {
   wchar_t host[MAX_COMPUTERNAME_LENGTH + 1] = L"";
   DWORD length = ARRAYSIZE(host);
   if (!GetComputerNameW(host, &length)) wcscpy(host, L"?");
-  if (!startSharing(g_port, wireHello(host))) return 1;
+  if (!startSharing(g_port, wireHello(host), g_allow)) return 1;
 
   Sampler sampler;
   bool watched = false;
@@ -130,7 +133,7 @@ BOOL WINAPI onConsoleControl(DWORD) {
 
 int run() {
   SetConsoleCtrlHandler(onConsoleControl, TRUE);
-  say(L"Listening on port " + std::to_wstring(g_port) + L". Ctrl+C ends it.");
+  say(L"Listening on port " + std::to_wstring(g_port) + L" for " + g_allow + L". Ctrl+C ends it.");
   if (serve() != 0) {
     say(L"Cannot listen on port " + std::to_wstring(g_port) + L". Is the service running, or another program on that port?");
     return 1;
@@ -211,7 +214,7 @@ bool addFirewallRule() {
   removeFirewallRule();  // one from an earlier install, with another port perhaps
   return netsh(L"advfirewall firewall add rule name=\"" + std::wstring(kRuleName) +
                L"\" dir=in action=allow protocol=TCP localport=" + std::to_wstring(g_port) +
-               L" program=\"" + exePath() + L"\" remoteip=" + g_allow + L" profile=any");
+               L" program=\"" + exePath() + L"\" remoteip=" + g_firewall + L" profile=any");
 }
 
 // Stops the service and waits until it has.
@@ -225,7 +228,8 @@ void stopService(SC_HANDLE service) {
 }
 
 int install() {
-  const std::wstring command = L"\"" + exePath() + L"\" service --port " + std::to_wstring(g_port);
+  const std::wstring command =
+      L"\"" + exePath() + L"\" service --port " + std::to_wstring(g_port) + L" --allow " + g_allow;
 
   const SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE);
   if (!manager) return fail(L"Cannot open the service manager");
@@ -266,9 +270,10 @@ int install() {
   failure.lpsaActions = actions;
   ChangeServiceConfig2W(service, SERVICE_CONFIG_FAILURE_ACTIONS, &failure);
   say(L"Service \"" + std::wstring(kDisplayName) + L"\" installed. It starts with Windows.");
+  say(L"It lets in: " + g_allow + L".");
 
   if (addFirewallRule())
-    say(L"Firewall: TCP port " + std::to_wstring(g_port) + L" is open for " + g_allow + L".");
+    say(L"Firewall: TCP port " + std::to_wstring(g_port) + L" is open for " + g_firewall + L".");
   else
     say(L"The firewall rule could not be added. Allow incoming TCP port " + std::to_wstring(g_port) +
         L" for this program by hand.");
@@ -322,10 +327,7 @@ bool readOptions(int count, wchar_t** arguments) {
       g_port = _wtoi(value.c_str());
       if (g_port < 1 || g_port > 65535) return false;
     } else if (option == L"--allow") {
-      // It becomes part of a command line: nothing but what an address list is made of.
-      if (value.empty() || value.find_first_not_of(L"0123456789abcdefABCDEF.:/,-") != std::wstring::npos) {
-        if (_wcsicmp(value.c_str(), L"any") != 0 && _wcsicmp(value.c_str(), L"LocalSubnet") != 0) return false;
-      }
+      if (!readAllowList(value, &g_firewall)) return false;
       g_allow = value;
     } else {
       return false;

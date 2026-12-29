@@ -110,4 +110,5 @@ target_link_libraries(CpuWidgetAgent PRIVATE
   oleaut32
   wbemuuid
   ws2_32    # the widgets that connect
+  iphlpapi  # the networks this PC is in
 )

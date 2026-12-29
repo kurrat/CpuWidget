@@ -132,19 +132,27 @@ The agent:
 | --- | --- |
 | `CpuWidgetAgent install [--port N] [--allow ADDRESSES]` | Install and start the service, add the firewall rule. Run again to change the port or the addresses, or after replacing the exe with a newer one |
 | `CpuWidgetAgent uninstall` | Stop and remove the service and the firewall rule |
-| `CpuWidgetAgent run [--port N]` | Run in the console until Ctrl+C, without a service |
+| `CpuWidgetAgent run [--port N] [--allow ADDRESSES]` | Run in the console until Ctrl+C, without a service |
 
 - `--port`: the TCP port, 28765 if not given. For another port enter the PC as
   `name:port` in the widget.
-- `--allow`: who may connect, for the firewall rule: addresses, ranges or
-  subnets separated by commas (`192.168.1.20,10.0.0.0/8`), or `any`. If not
-  given, the PC's own networks (`LocalSubnet`).
+- `--allow`: who may connect. Entries separated by commas: IP addresses, subnets
+  (`10.0.0.0/8`), names of PCs, `LocalSubnet` (the networks the PC is in) or
+  `any`. If not given, `LocalSubnet`. Example: `--allow 192.168.1.20,desk`.
+  - The agent turns away every connection from an address that is not in the
+    list, before it sends anything. A program on the PC itself is always let in.
+  - The firewall rule gets the same list. It cannot hold names: with a name in
+    the list the rule lets the local subnet in and the agent does the precise
+    check, so a PC that is named must be in the local subnet. Give a PC in
+    another network by its address.
+  - A name is looked up again every minute, so it follows a PC whose address
+    changes. A PC with a fixed address is best given by that address.
 - The service runs as "Local Service", an account without rights. It measures
   once a second while a widget is connected and nothing otherwise.
 - The agent only sends; it reads nothing that comes in over the network. What it
-  sends is not encrypted and there is no password: anyone the firewall rule lets
-  in can read the load, the process names and the drives of the PC. Keep the
-  rule to your own network.
+  sends is not encrypted and there is no password: a PC that `--allow` lets in
+  can read the load, the process names and the drives of the PC, and so can
+  someone in your network who takes over the address of such a PC.
 
 ### Settings
 Settings are kept in `CpuWidget.ini` next to the exe, written when a setting
@@ -214,7 +222,8 @@ exes and the first line of the menu.
   another PC always covers the last minute.
 - A service does not see the network drives a user has mapped, so the drives
   window of another PC lists its local drives only.
-- The traffic between agent and widget is neither encrypted nor authenticated.
+- The traffic between agent and widget is not encrypted, and the agent knows a
+  widget by its address only.
 
 ## Source layout
 | Path | What |
@@ -224,7 +233,7 @@ exes and the first line of the menu.
 | `src/Drives.h`, `.cpp` | Free space and health of the drives, on its own thread; no UI |
 | `src/Wire.h`, `.cpp` | The lines the agent sends and the widget reads |
 | `src/Remote.h`, `.cpp` | Widget: the connections to the agents of other PCs; no UI |
-| `src/Share.h`, `.cpp` | Agent: the port the widgets connect to |
+| `src/Share.h`, `.cpp` | Agent: the port the widgets connect to, and who may |
 | `src/main.cpp` | CpuWidget: windows, painting, tray, menu, settings |
 | `src/agent.cpp` | CpuWidgetAgent: the service, its install and removal |
 | `src/CpuWidget.rc`, `app.manifest`, `app.ico` | Version info, dialog, DPI awareness, icon |
