@@ -1,8 +1,8 @@
 @echo off
 setlocal EnableExtensions
 REM ===========================================================================
-REM  Build CpuWidget (MinGW-w64 / UCRT64, GCC) as a standalone exe.
-REM  Output: build\mingw-x64\bin\CpuWidget.exe
+REM  Build CpuWidget and CpuWidgetAgent (MinGW-w64 / UCRT64, GCC) as standalone exes.
+REM  Output: build\mingw-x64\bin\CpuWidget.exe and CpuWidgetAgent.exe
 REM
 REM  A running CpuWidget locks its exe: exit it (tray menu > Exit) first,
 REM  or the link step fails with "Permission denied".
@@ -28,8 +28,8 @@ if errorlevel 1 (
 )
 
 echo.
-echo === Building CpuWidget ===
-cmake --build build/mingw-x64 --target CpuWidget
+echo === Building CpuWidget and CpuWidgetAgent ===
+cmake --build build/mingw-x64
 if errorlevel 1 (
   echo.
   echo BUILD FAILED. If the linker reports "Permission denied", exit the running CpuWidget.
@@ -37,7 +37,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo === SUCCESS: build\mingw-x64\bin\CpuWidget.exe ===
+echo === SUCCESS: build\mingw-x64\bin\CpuWidget.exe and CpuWidgetAgent.exe ===
 
 popd
 endlocal

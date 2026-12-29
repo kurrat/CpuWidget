@@ -10,7 +10,11 @@ something starts to hog the CPU, without opening Task Manager.
 An optional second window lists the local and the mapped network drives with
 their free space and health, as "This PC" in Explorer does.
 
-One exe of about 400 KB, no installer, no DLLs. Windows 10 or 11, x64.
+It can also watch other PCs, a server that nobody is logged on to for example:
+each gets the same two windows, CPU and drives. On such a PC runs
+`CpuWidgetAgent.exe`, a small Windows service that sends the figures.
+
+Two exes, each on its own: no installer, no DLLs. Windows 10 or 11, x64.
 
 ## Use
 Start `CpuWidget.exe`. A widget appears in the top right corner and an icon in the tray.
@@ -25,7 +29,8 @@ Start `CpuWidget.exe`. A widget appears in the top right corner and an icon in t
 | Drives window | Right click | Menu |
 | Drives window | Click on a row | Switch between free space and disk details |
 | Drives window | Double click on a row | Open the drive in Explorer |
-| Tray icon | Left click | Show or hide the widget and the drives window |
+| Window of another PC | Drag, right click, click on a row | As in the window of this PC |
+| Tray icon | Left click | Show or hide all windows |
 | Tray icon | Right click | Menu |
 | Tray icon | Hover | Total load and the three busiest groups |
 
@@ -36,11 +41,12 @@ Colours: green below 60 %, amber from 60 %, red from 85 %.
 
 ### Menu
 - The first line shows the version.
-- **Show widget**, **Always on top**, **Opacity**. They apply to both windows.
+- **Show widget**, **Always on top**, **Opacity**. They apply to all windows.
 - **Show drives**: the drives window (see below). Off by default.
 - **Show disk details**: the rows of the drives window show the disk instead of
   the free space. The same as a click on a row.
-- **Click-through**: mouse clicks pass through the widget. Use the tray icon to get the menu back.
+- **Remotes**: the other PCs that are watched (see below).
+- **Click-through**: mouse clicks pass through the windows. Use the tray icon to get the menu back.
 - **Refresh every**: 0.5, 1, 2 or 5 seconds.
 - **Rows**: how many groups to list.
 - **Show descriptions**: list each group by the description stored in its exe
@@ -92,10 +98,62 @@ Local drives are read every 15 seconds, network drives every 2 minutes, the
 disks' values every 5 minutes, the status of Windows every 30 minutes, and all of
 them when a drive is plugged in, removed or mapped.
 
+### Other PCs
+On the PC to be watched, copy `CpuWidgetAgent.exe` into a folder that is not in
+a user's profile, `C:\Program Files\CpuWidget` for example, open a command prompt
+with "Run as administrator" there and run
+
+```
+CpuWidgetAgent install
+```
+
+This installs the service "CpuWidget Agent", which starts with Windows, adds a
+firewall rule for it, and starts it. Nobody has to be logged on.
+
+Then on the PC with the widget: menu > **Remotes** > **Add…**, and enter the
+name or the IP address of the other PC. Up to 8 PCs can be added.
+
+- Each PC gets a CPU window and a drives window. They show the name of the PC
+  and otherwise look and behave like those of this PC. New ones appear beside
+  the widget; each moves on its own and keeps its place.
+- **Remotes** has an entry per PC with **Show CPU**, **Show drives** and
+  **Remove**, and **Rows** for the CPU windows of all other PCs. With 0 rows
+  such a window shows only the number and the graph.
+- While a PC does not answer, its windows say `offline`. The widget tries again
+  every 5 seconds.
+- The early warning and the drive health notifications work for the other PCs
+  too and name the PC. The tray icon and its tip are about this PC only.
+- **Show descriptions**, **Percent of one core** and **Show disk details** apply
+  to all windows. A double click opens nothing in the windows of another PC.
+
+The agent:
+
+| Command | Effect |
+| --- | --- |
+| `CpuWidgetAgent install [--port N] [--allow ADDRESSES]` | Install and start the service, add the firewall rule. Run again to change the port or the addresses, or after replacing the exe with a newer one |
+| `CpuWidgetAgent uninstall` | Stop and remove the service and the firewall rule |
+| `CpuWidgetAgent run [--port N]` | Run in the console until Ctrl+C, without a service |
+
+- `--port`: the TCP port, 28765 if not given. For another port enter the PC as
+  `name:port` in the widget.
+- `--allow`: who may connect, for the firewall rule: addresses, ranges or
+  subnets separated by commas (`192.168.1.20,10.0.0.0/8`), or `any`. If not
+  given, the PC's own networks (`LocalSubnet`).
+- The service runs as "Local Service", an account without rights. It measures
+  once a second while a widget is connected and nothing otherwise.
+- The agent only sends; it reads nothing that comes in over the network. What it
+  sends is not encrypted and there is no password: anyone the firewall rule lets
+  in can read the load, the process names and the drives of the PC. Keep the
+  rule to your own network.
+
 ### Settings
 Settings are kept in `CpuWidget.ini` next to the exe, written when a setting
 changes and on exit. `AlertPercent` and `AlertSeconds` have no menu entry: exit
 CpuWidget, edit the ini, start it again.
+
+The other PCs have a section each, `[Remote1]`, `[Remote2]` and so on, with
+`Address` as it was entered. `Name` has no menu entry either: set it to show a
+name of your choice instead of the one the PC gives itself.
 
 ## Build
 Needs MSYS2 with the UCRT64 toolchain in `C:\msys64\ucrt64\bin`
@@ -105,14 +163,15 @@ Needs MSYS2 with the UCRT64 toolchain in `C:\msys64\ucrt64\bin`
 build_gcc.bat
 ```
 
-The result is `build\mingw-x64\bin\CpuWidget.exe`. Exit a running CpuWidget
-first; Windows locks the exe while it runs.
+The results are `CpuWidget.exe` and `CpuWidgetAgent.exe` in `build\mingw-x64\bin`.
+Exit a CpuWidget and stop an agent that run from there first; Windows locks an
+exe while it runs.
 
 `tools\make_icon.ps1` regenerates `src\app.ico`.
 
 The version is set once, in `project(CpuWidget VERSION ...)` in `CMakeLists.txt`.
 CMake writes it into a generated `version.h`, which feeds the version info of the
-exe and the first line of the menu.
+exes and the first line of the menu.
 
 ## How it measures
 - Once per refresh, `NtQuerySystemInformation(SystemProcessInformation)` returns
@@ -130,6 +189,11 @@ exe and the first line of the menu.
   own values are the NVMe health log (`IOCTL_STORAGE_QUERY_PROPERTY`) and the
   SMART attributes of SATA disks (`IOCTL_STORAGE_PREDICT_FAILURE`). None of this
   needs admin rights.
+- The agent measures in the same way and sends one line of text per second over
+  TCP to each widget that has connected: the total and the 12 busiest groups with
+  their descriptions. The drives follow when they change. The widget has one
+  thread per PC, which connects, reads, and connects again when nothing has come
+  for 15 seconds. `src/Wire.h` describes the lines.
 
 ## Limits
 - A process that starts and exits between two snapshots is not counted. During a
@@ -146,6 +210,11 @@ exe and the first line of the menu.
 - An NVMe media error or a reallocated sector is counted for the life of the
   disk, so such a disk stays amber.
 - A drive without a letter (mounted into a folder) is not listed.
+- The agent sends once a second, whatever **Refresh every** says; the graph of
+  another PC always covers the last minute.
+- A service does not see the network drives a user has mapped, so the drives
+  window of another PC lists its local drives only.
+- The traffic between agent and widget is neither encrypted nor authenticated.
 
 ## Source layout
 | Path | What |
@@ -153,8 +222,13 @@ exe and the first line of the menu.
 | `src/Sampler.h`, `.cpp` | Measuring; no UI |
 | `src/Descriptions.h`, `.cpp` | File description per exe name, cached |
 | `src/Drives.h`, `.cpp` | Free space and health of the drives, on its own thread; no UI |
-| `src/main.cpp` | Windows, painting, tray, menu, settings |
-| `src/CpuWidget.rc`, `app.manifest`, `app.ico` | Version info, DPI awareness, icon |
+| `src/Wire.h`, `.cpp` | The lines the agent sends and the widget reads |
+| `src/Remote.h`, `.cpp` | Widget: the connections to the agents of other PCs; no UI |
+| `src/Share.h`, `.cpp` | Agent: the port the widgets connect to |
+| `src/main.cpp` | CpuWidget: windows, painting, tray, menu, settings |
+| `src/agent.cpp` | CpuWidgetAgent: the service, its install and removal |
+| `src/CpuWidget.rc`, `app.manifest`, `app.ico` | Version info, dialog, DPI awareness, icon |
+| `src/Agent.rc` | Version info of the agent |
 | `src/version.h.in` | Template for the generated `version.h` |
 | `tools/make_icon.ps1` | Draws the icon |
 | `PLAN.md` | Scope of version 1.0 and ideas for later |

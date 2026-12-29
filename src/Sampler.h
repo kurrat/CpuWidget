@@ -11,6 +11,9 @@ struct ProcGroup {
   int count = 0;       // running processes of that name
   uint32_t pid = 0;    // the busiest process of that name
   double percent = 0;  // share of the whole machine's CPU, 0..100
+  // The exe's file description. Not filled by the Sampler: CpuWidgetAgent adds it
+  // before it sends a sample, so only the groups of another PC have one.
+  std::wstring description;
 };
 
 struct Sample {

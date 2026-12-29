@@ -1,6 +1,7 @@
 // CpuWidget — tray icon + desktop widget showing CPU load and the busiest
 // processes, grouped by name, and a second window with the drives and how full
-// they are. Windows, painting, tray, menu and settings.
+// they are. The same two windows for each other PC that is watched.
+// Windows, painting, tray, menu and settings.
 
 #include <windows.h>
 #include <dbt.h>
@@ -13,11 +14,13 @@
 #include <cstdlib>
 #include <cwchar>
 #include <deque>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "Descriptions.h"
 #include "Drives.h"
+#include "Remote.h"
 #include "Sampler.h"
 #include "resource.h"
 #include "version.h"
@@ -25,14 +28,18 @@
 namespace {
 
 const wchar_t kClassName[] = L"CpuWidgetWindow";
+const wchar_t kRemoteClassName[] = L"CpuWidgetRemote";
 const wchar_t kDrivesClassName[] = L"CpuWidgetDrives";
 const wchar_t kAppName[] = L"CpuWidget";
+const wchar_t kSection[] = L"CpuWidget";
 const wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const UINT kTrayMessage = WM_APP + 1;
 const UINT kDrivesMessage = WM_APP + 2;  // the drive monitor has a new list
+const UINT kRemoteMessage = WM_APP + 3;  // news of another PC; wParam: id, lParam: RemoteEvent
 const UINT_PTR kTimerId = 1;
 const size_t kHistory = 60;
 const int kNoPosition = -100000;
+const size_t kMaxRemotes = 8;
 
 enum MenuId : UINT {
   IDM_SHOW = 100,
@@ -46,16 +53,22 @@ enum MenuId : UINT {
   IDM_AUTOSTART,
   IDM_TASKMGR,
   IDM_RESETPOS,
+  IDM_ADDREMOTE,
   IDM_EXIT,
-  IDM_OPACITY = 200,   // + percent
-  IDM_INTERVAL = 400,  // + index into kIntervals
-  IDM_ROWS = 500,      // + row count
+  IDM_OPACITY = 200,     // + percent
+  IDM_INTERVAL = 400,    // + index into kIntervals
+  IDM_ROWS = 500,        // + row count
+  IDM_REMOTEROWS = 600,  // + row count
+  IDM_REMOTE = 1000,     // + 4 * index of the remote + RemoteAction
 };
+
+enum RemoteAction : UINT { kRemoteShow, kRemoteDrives, kRemoteRemove };
 
 const int kIntervals[] = {500, 1000, 2000, 5000};
 const wchar_t* const kIntervalNames[] = {L"0.5 s", L"1 s", L"2 s", L"5 s"};
 const int kOpacities[] = {100, 90, 80, 70, 60, 50};
 const int kRowChoices[] = {3, 5, 6, 8, 10, 12};
+const int kRemoteRowChoices[] = {0, 3, 5, 6, 8, 10, 12};
 
 // Colours (dark theme).
 const COLORREF kBackground = RGB(28, 28, 30);
@@ -76,6 +89,7 @@ struct Settings {
   int opacity = 92;       // percent
   int intervalMs = 1000;
   int rows = 6;
+  int remoteRows = 3;     // rows of the CPU windows of other PCs
   int perCore = 0;        // show percentages with 100 % = one core
   int descriptions = 0;   // rows show the exe's file description instead of its name
   int notify = 0;         // tray notification on sustained load
@@ -87,19 +101,19 @@ struct Settings {
   int drivesY = kNoPosition;
 };
 
-struct App {
-  HINSTANCE instance = nullptr;
+struct Remote;
+
+// A CPU window: the widget of this PC, or that of another one. Each can sit on
+// its own monitor, so each has its DPI and its fonts.
+struct CpuPanel {
   HWND hwnd = nullptr;
+  Remote* remote = nullptr;  // null: this PC
+  int* x = nullptr;          // where its position is kept
+  int* y = nullptr;
   UINT dpi = 96;
   HFONT fontBig = nullptr;
   HFONT fontText = nullptr;
-  HICON trayIcon = nullptr;
-  UINT taskbarCreated = 0;
-  std::wstring iniPath;
-  std::wstring exePath;
 
-  Settings settings;
-  Sampler sampler;
   Sample sample;
   bool haveSample = false;
   std::deque<double> history;
@@ -108,32 +122,85 @@ struct App {
   bool alert = false;
   bool notified = false;
 
-  bool pressed = false;  // left button went down on the widget and has not moved far
+  bool pressed = false;  // left button went down on the window and has not moved far
   POINT pressPoint{};
+};
 
-  // The drives window. It can sit on another monitor, so it has its own DPI and font.
-  HWND hwndDrives = nullptr;
-  UINT drivesDpi = 96;
-  HFONT fontDrives = nullptr;
+// A drives window, of this PC or of another one.
+struct DrivesPanel {
+  HWND hwnd = nullptr;
+  Remote* remote = nullptr;
+  int* x = nullptr;
+  int* y = nullptr;
+  UINT dpi = 96;
+  HFONT font = nullptr;
+
   std::vector<DriveInfo> drives;
   DriveHealth healthSeen[26] = {};  // per letter, what a notification last reported
-  bool drivesPressed = false;
-  POINT drivesPressPoint{};
+
+  bool pressed = false;
+  POINT pressPoint{};
+};
+
+// Another PC, on which CpuWidgetAgent runs.
+struct Remote {
+  std::wstring address;  // as entered: name or IP address, with ":port" if not the usual one
+  std::wstring name;     // from the ini; shown instead of the name the PC gives itself
+  int show = 1;          // its CPU window
+  int drives = 1;        // its drives window
+  int x = kNoPosition;
+  int y = kNoPosition;
+  int drivesX = kNoPosition;
+  int drivesY = kNoPosition;
+
+  int watch = 0;  // id of the connection, 0: not watched
+  bool connected = false;
+  std::wstring host;  // the name the PC gives itself, once it has answered
+
+  CpuPanel cpu;
+  DrivesPanel disks;
+};
+
+struct App {
+  HINSTANCE instance = nullptr;
+  HWND hwnd = nullptr;  // the main window: the CPU window of this PC
+  HICON trayIcon = nullptr;
+  UINT taskbarCreated = 0;
+  std::wstring iniPath;
+  std::wstring exePath;
+
+  Settings settings;
+  Sampler sampler;
+  CpuPanel cpu;
+  DrivesPanel disks;
+
+  std::vector<std::unique_ptr<Remote>> remotes;
+  size_t savedRemotes = 0;  // sections in the ini
+  bool dialogOpen = false;
 };
 
 App g;
 
 // ---------------------------------------------------------------- settings
 
-int readInt(const wchar_t* key, int fallback) {
-  return static_cast<int>(GetPrivateProfileIntW(L"CpuWidget", key, fallback, g.iniPath.c_str()));
+int readInt(const wchar_t* key, int fallback, const wchar_t* section = kSection) {
+  return static_cast<int>(GetPrivateProfileIntW(section, key, fallback, g.iniPath.c_str()));
 }
 
-void writeInt(const wchar_t* key, int value) {
+void writeInt(const wchar_t* key, int value, const wchar_t* section = kSection) {
   wchar_t text[32];
   swprintf(text, 32, L"%d", value);
-  WritePrivateProfileStringW(L"CpuWidget", key, text, g.iniPath.c_str());
+  WritePrivateProfileStringW(section, key, text, g.iniPath.c_str());
 }
+
+std::wstring readText(const wchar_t* key, const wchar_t* section) {
+  wchar_t text[256];
+  GetPrivateProfileStringW(section, key, L"", text, ARRAYSIZE(text), g.iniPath.c_str());
+  return text;
+}
+
+// The other PCs have a section each: [Remote1], [Remote2], ...
+std::wstring remoteSection(size_t index) { return L"Remote" + std::to_wstring(index + 1); }
 
 void loadSettings() {
   Settings& s = g.settings;
@@ -145,6 +212,7 @@ void loadSettings() {
   s.opacity = std::clamp(readInt(L"Opacity", s.opacity), 20, 100);
   s.intervalMs = std::clamp(readInt(L"IntervalMs", s.intervalMs), 250, 60000);
   s.rows = std::clamp(readInt(L"Rows", s.rows), 1, 20);
+  s.remoteRows = std::clamp(readInt(L"RemoteRows", s.remoteRows), 0, 20);
   s.perCore = readInt(L"PercentOfOneCore", s.perCore) != 0;
   s.descriptions = readInt(L"ShowDescriptions", s.descriptions) != 0;
   s.notify = readInt(L"Notify", s.notify) != 0;
@@ -154,6 +222,23 @@ void loadSettings() {
   s.driveDetails = readInt(L"DriveDetails", s.driveDetails) != 0;
   s.drivesX = readInt(L"DrivesX", s.drivesX);
   s.drivesY = readInt(L"DrivesY", s.drivesY);
+
+  for (size_t i = 0; i < kMaxRemotes; ++i) {
+    const std::wstring section = remoteSection(i);
+    const std::wstring address = readText(L"Address", section.c_str());
+    if (address.empty()) break;
+    auto remote = std::make_unique<Remote>();
+    remote->address = address;
+    remote->name = readText(L"Name", section.c_str());
+    remote->show = readInt(L"Show", 1, section.c_str()) != 0;
+    remote->drives = readInt(L"Drives", 1, section.c_str()) != 0;
+    remote->x = readInt(L"X", kNoPosition, section.c_str());
+    remote->y = readInt(L"Y", kNoPosition, section.c_str());
+    remote->drivesX = readInt(L"DrivesX", kNoPosition, section.c_str());
+    remote->drivesY = readInt(L"DrivesY", kNoPosition, section.c_str());
+    g.remotes.push_back(std::move(remote));
+  }
+  g.savedRemotes = g.remotes.size();
 }
 
 void saveSettings() {
@@ -166,6 +251,7 @@ void saveSettings() {
   writeInt(L"Opacity", s.opacity);
   writeInt(L"IntervalMs", s.intervalMs);
   writeInt(L"Rows", s.rows);
+  writeInt(L"RemoteRows", s.remoteRows);
   writeInt(L"PercentOfOneCore", s.perCore);
   writeInt(L"ShowDescriptions", s.descriptions);
   writeInt(L"Notify", s.notify);
@@ -175,6 +261,22 @@ void saveSettings() {
   writeInt(L"DriveDetails", s.driveDetails);
   writeInt(L"DrivesX", s.drivesX);
   writeInt(L"DrivesY", s.drivesY);
+
+  for (size_t i = 0; i < g.remotes.size(); ++i) {
+    const Remote& remote = *g.remotes[i];
+    const std::wstring section = remoteSection(i);
+    WritePrivateProfileStringW(section.c_str(), L"Address", remote.address.c_str(), g.iniPath.c_str());
+    WritePrivateProfileStringW(section.c_str(), L"Name", remote.name.c_str(), g.iniPath.c_str());
+    writeInt(L"Show", remote.show, section.c_str());
+    writeInt(L"Drives", remote.drives, section.c_str());
+    writeInt(L"X", remote.x, section.c_str());
+    writeInt(L"Y", remote.y, section.c_str());
+    writeInt(L"DrivesX", remote.drivesX, section.c_str());
+    writeInt(L"DrivesY", remote.drivesY, section.c_str());
+  }
+  for (size_t i = g.remotes.size(); i < g.savedRemotes; ++i)  // of remotes that were removed
+    WritePrivateProfileStringW(remoteSection(i).c_str(), nullptr, nullptr, g.iniPath.c_str());
+  g.savedRemotes = g.remotes.size();
 }
 
 bool autostartEnabled() {
@@ -202,10 +304,7 @@ void setAutostart(bool enable) {
 
 // ---------------------------------------------------------------- helpers
 
-int scale(int dip) { return MulDiv(dip, static_cast<int>(g.dpi), 96); }
-
-// The same for the drives window.
-int dscale(int dip) { return MulDiv(dip, static_cast<int>(g.drivesDpi), 96); }
+int scale(UINT dpi, int dip) { return MulDiv(dip, static_cast<int>(dpi), 96); }
 
 COLORREF blend(COLORREF a, COLORREF b, double amountOfA) {
   auto mix = [&](int ca, int cb) {
@@ -226,10 +325,11 @@ void fillRect(HDC dc, const RECT& rc, COLORREF colour) {
   FillRect(dc, &rc, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
 }
 
-// Formats a share of the whole machine, or of one core if that mode is on.
-void formatPercent(wchar_t* out, size_t size, double percentOfMachine) {
+// Formats a share of a whole machine with `cpuCount` processors, or of one core
+// if that mode is on.
+void formatPercent(wchar_t* out, size_t size, double percentOfMachine, int cpuCount) {
   double value = percentOfMachine;
-  if (g.settings.perCore) value *= g.sample.cpuCount;
+  if (g.settings.perCore) value *= cpuCount;
   if (value < 9.95)
     swprintf(out, size, L"%.1f%%", value);
   else
@@ -237,10 +337,12 @@ void formatPercent(wchar_t* out, size_t size, double percentOfMachine) {
 }
 
 // described: use the exe's file description where there is one (widget rows).
-std::wstring groupLabel(const ProcGroup& group, bool described = false) {
+// remote: the group is of another PC, which has sent the description along.
+std::wstring groupLabel(const ProcGroup& group, bool described = false, bool remote = false) {
   std::wstring label = group.name;
   if (described) {
-    const std::wstring& description = describeProcess(group.name, group.pid);
+    const std::wstring& description =
+        remote ? group.description : describeProcess(group.name, group.pid);
     if (!description.empty()) label = description;
   }
   if (group.count > 1) {
@@ -251,43 +353,83 @@ std::wstring groupLabel(const ProcGroup& group, bool described = false) {
   return label;
 }
 
+// What another PC is called in its windows, the menu and notifications.
+std::wstring remoteTitle(const Remote& remote) {
+  if (!remote.name.empty()) return remote.name;
+  if (!remote.host.empty()) return remote.host;
+  return remote.address;
+}
+
+// The line that names the PC in its windows.
+std::wstring remoteHeading(const Remote& remote) {
+  return remote.connected ? remoteTitle(remote) : remoteTitle(remote) + L" \u00B7 offline";
+}
+
 HFONT makeFont(int pixels, int weight) {
   return CreateFontW(-pixels, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
                      L"Segoe UI");
 }
 
-void createFonts() {
-  if (g.fontBig) DeleteObject(g.fontBig);
-  if (g.fontText) DeleteObject(g.fontText);
-  g.fontBig = makeFont(scale(26), FW_SEMIBOLD);
-  g.fontText = makeFont(scale(13), FW_NORMAL);
+void createFonts(CpuPanel& panel) {
+  if (panel.fontBig) DeleteObject(panel.fontBig);
+  if (panel.fontText) DeleteObject(panel.fontText);
+  panel.fontBig = makeFont(scale(panel.dpi, 26), FW_SEMIBOLD);
+  panel.fontText = makeFont(scale(panel.dpi, 13), FW_NORMAL);
 }
 
-void createDrivesFont() {
-  if (g.fontDrives) DeleteObject(g.fontDrives);
-  g.fontDrives = makeFont(dscale(13), FW_NORMAL);
+void createFonts(DrivesPanel& panel) {
+  if (panel.font) DeleteObject(panel.font);
+  panel.font = makeFont(scale(panel.dpi, 13), FW_NORMAL);
 }
 
-int rowsTop() { return scale(10) + scale(42); }
-
-SIZE widgetSize() {
-  const int pad = scale(10);
-  return SIZE{scale(236), pad + scale(42) + g.settings.rows * scale(20) + pad - scale(2)};
+void deleteFonts(CpuPanel& panel) {
+  if (panel.fontBig) DeleteObject(panel.fontBig);
+  if (panel.fontText) DeleteObject(panel.fontText);
+  panel.fontBig = panel.fontText = nullptr;
 }
 
-// The drives window: as wide as the widget, one row per drive.
-SIZE drivesSize() {
-  const int rows = std::max<int>(1, static_cast<int>(g.drives.size()));
-  return SIZE{dscale(236), dscale(10) + rows * dscale(20) + dscale(10) - dscale(2)};
+void deleteFonts(DrivesPanel& panel) {
+  if (panel.font) DeleteObject(panel.font);
+  panel.font = nullptr;
+}
+
+int panelRows(const CpuPanel& panel) {
+  return panel.remote ? g.settings.remoteRows : g.settings.rows;
+}
+
+int rowsTop(const CpuPanel& panel) { return scale(panel.dpi, 10) + scale(panel.dpi, 42); }
+
+SIZE panelSize(const CpuPanel& panel) {
+  const UINT dpi = panel.dpi;
+  const int pad = scale(dpi, 10);
+  const int rows = panelRows(panel);
+  if (rows == 0) return SIZE{scale(dpi, 236), pad + scale(dpi, 34) + pad};  // number and graph only
+  return SIZE{scale(dpi, 236), pad + scale(dpi, 42) + rows * scale(dpi, 20) + pad - scale(dpi, 2)};
+}
+
+// The drives window of another PC starts with a row that names the PC.
+int titleRows(const DrivesPanel& panel) { return panel.remote ? 1 : 0; }
+
+// Rows below the title: one per drive, or one that says the list is being read.
+int driveRows(const DrivesPanel& panel) {
+  if (!panel.drives.empty()) return static_cast<int>(panel.drives.size());
+  return !panel.remote || panel.remote->connected ? 1 : 0;
+}
+
+// As wide as the widget.
+SIZE panelSize(const DrivesPanel& panel) {
+  const UINT dpi = panel.dpi;
+  const int rows = titleRows(panel) + driveRows(panel);
+  return SIZE{scale(dpi, 236), scale(dpi, 10) + rows * scale(dpi, 20) + scale(dpi, 10) - scale(dpi, 2)};
 }
 
 // The drive whose row is at this height of the drives window, or null.
-const DriveInfo* driveAt(int y) {
-  const int offset = y - dscale(10);
+const DriveInfo* driveAt(const DrivesPanel& panel, int y) {
+  const int offset = y - scale(panel.dpi, 10) - titleRows(panel) * scale(panel.dpi, 20);
   if (offset < 0) return nullptr;
-  const size_t index = static_cast<size_t>(offset / dscale(20));
-  return index < g.drives.size() ? &g.drives[index] : nullptr;
+  const size_t index = static_cast<size_t>(offset / scale(panel.dpi, 20));
+  return index < panel.drives.size() ? &panel.drives[index] : nullptr;
 }
 
 // Sizes as Explorer shows them: 1 GB is 1024 MB.
@@ -341,11 +483,26 @@ std::wstring driveDetailText(const DriveInfo& drive) {
   return text;
 }
 
+// Calls `action` with every window there is.
+template <class Action>
+void forEachWindow(Action action) {
+  action(g.cpu.hwnd);
+  action(g.disks.hwnd);
+  for (const auto& remote : g.remotes) {
+    action(remote->cpu.hwnd);
+    action(remote->disks.hwnd);
+  }
+}
+
+void repaintAll() {
+  forEachWindow([](HWND hwnd) { InvalidateRect(hwnd, nullptr, FALSE); });
+}
+
 // ---------------------------------------------------------------- painting
 
-void paintHistory(HDC dc, const RECT& area, COLORREF accent) {
+void paintHistory(HDC dc, const RECT& area, COLORREF accent, const std::deque<double>& history) {
   fillRect(dc, area, kPanel);
-  const int count = static_cast<int>(g.history.size());
+  const int count = static_cast<int>(history.size());
   if (count < 2) return;
 
   const int width = area.right - area.left;
@@ -354,7 +511,7 @@ void paintHistory(HDC dc, const RECT& area, COLORREF accent) {
   const int first = static_cast<int>(kHistory) - count;  // newest value sits at the right edge
   for (int i = 0; i < count; ++i) {
     points[i].x = area.left + MulDiv(first + i, width - 1, static_cast<int>(kHistory) - 1);
-    points[i].y = area.bottom - 1 - static_cast<int>(g.history[i] * height / 100.0 + 0.5);
+    points[i].y = area.bottom - 1 - static_cast<int>(history[i] * height / 100.0 + 0.5);
   }
   points[count] = POINT{points[count - 1].x, area.bottom};
   points[count + 1] = POINT{points[0].x, area.bottom};
@@ -371,11 +528,12 @@ void paintHistory(HDC dc, const RECT& area, COLORREF accent) {
   SelectObject(dc, oldBrush);
 }
 
-void paint(HDC target) {
+void paint(const CpuPanel& panel, HDC target) {
   RECT client;
-  GetClientRect(g.hwnd, &client);
+  GetClientRect(panel.hwnd, &client);
   const int width = client.right;
   const int height = client.bottom;
+  const UINT dpi = panel.dpi;
 
   HDC dc = CreateCompatibleDC(target);
   HBITMAP bitmap = CreateCompatibleBitmap(target, width, height);
@@ -386,45 +544,54 @@ void paint(HDC target) {
   SetDCBrushColor(dc, kFrame);
   FrameRect(dc, &client, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
 
-  const int pad = scale(10);
-  const COLORREF accent = g.alert ? kHot : loadColour(g.sample.total);
+  const int pad = scale(dpi, 10);
+  const COLORREF accent = panel.alert ? kHot : loadColour(panel.sample.total);
   wchar_t text[64];
 
   // Total load, large.
-  HGDIOBJ oldFont = SelectObject(dc, g.fontBig);
-  SetTextColor(dc, g.haveSample ? accent : kTextDim);
-  if (g.haveSample)
-    swprintf(text, 64, L"%.0f%%", g.sample.total);
+  HGDIOBJ oldFont = SelectObject(dc, panel.fontBig);
+  SetTextColor(dc, panel.haveSample ? accent : kTextDim);
+  if (panel.haveSample)
+    swprintf(text, 64, L"%.0f%%", panel.sample.total);
   else
     wcscpy(text, L"\u2013");
-  RECT big{pad, pad - scale(2), pad + scale(76), pad + scale(34)};
+  RECT big{pad, pad - scale(dpi, 2), pad + scale(dpi, 76), pad + scale(dpi, 34)};
   DrawTextW(dc, text, -1, &big, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-  // History graph.
-  RECT graph{pad + scale(80), pad, width - pad, pad + scale(34)};
-  paintHistory(dc, graph, accent);
+  // History graph. That of another PC has the PC's name in its top left corner.
+  RECT graph{pad + scale(dpi, 80), pad, width - pad, pad + scale(dpi, 34)};
+  paintHistory(dc, graph, accent, panel.history);
+  SelectObject(dc, panel.fontText);
+  if (panel.remote) {
+    const std::wstring heading = remoteHeading(*panel.remote);
+    RECT name{graph.left + scale(dpi, 5), graph.top + scale(dpi, 1), graph.right - scale(dpi, 4),
+              graph.top + scale(dpi, 18)};
+    SetTextColor(dc, panel.remote->connected ? kText : kTextDim);
+    DrawTextW(dc, heading.c_str(), -1, &name,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+  }
 
   // Busiest groups.
-  SelectObject(dc, g.fontText);
-  const int rowPitch = scale(20);
-  const int rowHeight = scale(18);
-  int y = pad + scale(42);
-  for (int i = 0; i < g.settings.rows; ++i, y += rowPitch) {
-    if (!g.haveSample || i >= static_cast<int>(g.sample.groups.size())) continue;
-    const ProcGroup& group = g.sample.groups[i];
+  const int rowPitch = scale(dpi, 20);
+  const int rowHeight = scale(dpi, 18);
+  const int rows = panelRows(panel);
+  int y = pad + scale(dpi, 42);
+  for (int i = 0; i < rows; ++i, y += rowPitch) {
+    if (!panel.haveSample || i >= static_cast<int>(panel.sample.groups.size())) continue;
+    const ProcGroup& group = panel.sample.groups[i];
     RECT row{pad, y, width - pad, y + rowHeight};
 
     RECT bar = row;
     bar.right = row.left + static_cast<int>((row.right - row.left) * group.percent / 100.0 + 0.5);
     if (bar.right > bar.left) fillRect(dc, bar, blend(loadColour(group.percent), kBackground, 0.38));
 
-    formatPercent(text, 64, group.percent);
-    RECT value{row.right - scale(56), row.top, row.right - scale(5), row.bottom};
+    formatPercent(text, 64, group.percent, panel.sample.cpuCount);
+    RECT value{row.right - scale(dpi, 56), row.top, row.right - scale(dpi, 5), row.bottom};
     SetTextColor(dc, kText);
     DrawTextW(dc, text, -1, &value, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-    const std::wstring label = groupLabel(group, g.settings.descriptions != 0);
-    RECT name{row.left + scale(5), row.top, value.left - scale(4), row.bottom};
+    const std::wstring label = groupLabel(group, g.settings.descriptions != 0, panel.remote != nullptr);
+    RECT name{row.left + scale(dpi, 5), row.top, value.left - scale(dpi, 4), row.bottom};
     DrawTextW(dc, label.c_str(), -1, &name,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
   }
@@ -436,11 +603,12 @@ void paint(HDC target) {
   DeleteDC(dc);
 }
 
-void paintDrives(HDC target) {
+void paint(const DrivesPanel& panel, HDC target) {
   RECT client;
-  GetClientRect(g.hwndDrives, &client);
+  GetClientRect(panel.hwnd, &client);
   const int width = client.right;
   const int height = client.bottom;
+  const UINT dpi = panel.dpi;
 
   HDC dc = CreateCompatibleDC(target);
   HBITMAP bitmap = CreateCompatibleBitmap(target, width, height);
@@ -451,30 +619,38 @@ void paintDrives(HDC target) {
   SetDCBrushColor(dc, kFrame);
   FrameRect(dc, &client, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
 
-  HGDIOBJ oldFont = SelectObject(dc, g.fontDrives);
-  const int pad = dscale(10);
-  const int rowPitch = dscale(20);
-  const int rowHeight = dscale(18);
+  HGDIOBJ oldFont = SelectObject(dc, panel.font);
+  const int pad = scale(dpi, 10);
+  const int rowPitch = scale(dpi, 20);
+  const int rowHeight = scale(dpi, 18);
   const UINT format = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
   int y = pad;
 
-  if (g.drives.empty()) {
+  if (panel.remote) {  // which PC these drives are of
+    const std::wstring heading = remoteHeading(*panel.remote);
+    RECT row{pad + scale(dpi, 5), y, width - pad, y + rowHeight};
+    SetTextColor(dc, panel.remote->connected ? kText : kTextDim);
+    DrawTextW(dc, heading.c_str(), -1, &row, DT_LEFT | DT_END_ELLIPSIS | format);
+    y += rowPitch;
+  }
+
+  if (panel.drives.empty() && driveRows(panel) > 0) {
     RECT row{pad, y, width - pad, y + rowHeight};
     SetTextColor(dc, kTextDim);
     DrawTextW(dc, L"Reading drives\u2026", -1, &row, DT_LEFT | format);
   }
 
   const bool details = g.settings.driveDetails != 0;
-  for (const DriveInfo& drive : g.drives) {
+  for (const DriveInfo& drive : panel.drives) {
     RECT row{pad, y, width - pad, y + rowHeight};
     y += rowPitch;
 
     // Health: a strip at the left end of the row.
-    RECT strip{row.left, row.top, row.left + dscale(3), row.bottom};
+    RECT strip{row.left, row.top, row.left + scale(dpi, 3), row.bottom};
     fillRect(dc, strip, healthColour(drive.health));
 
     // A bar on a track: how full the drive is, or with details how worn the disk.
-    RECT track{strip.right + dscale(2), row.top, row.right, row.bottom};
+    RECT track{strip.right + scale(dpi, 2), row.top, row.right, row.bottom};
     fillRect(dc, track, kPanel);
     double level = -1;
     if (details)
@@ -502,8 +678,8 @@ void paintDrives(HDC target) {
     SIZE extent{};
     GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &extent);
     const int widest = (track.right - track.left) * 6 / 10;  // leave room for the name
-    RECT value{row.right - dscale(5) - std::min<int>(extent.cx, widest), row.top,
-               row.right - dscale(5), row.bottom};
+    RECT value{row.right - scale(dpi, 5) - std::min<int>(extent.cx, widest), row.top,
+               row.right - scale(dpi, 5), row.bottom};
     SetTextColor(dc, !drive.available ? kTextDim
                                       : (details && unwell ? healthColour(drive.health) : kText));
     DrawTextW(dc, text.c_str(), -1, &value, DT_RIGHT | DT_END_ELLIPSIS | format);
@@ -513,7 +689,7 @@ void paintDrives(HDC target) {
     if (!what.empty()) label += L"  " + what;
     SetTextColor(dc, unwell ? healthColour(drive.health)  // the name too: the strip is small
                             : (drive.available ? kText : kTextDim));
-    RECT name{track.left + dscale(5), row.top, value.left - dscale(6), row.bottom};
+    RECT name{track.left + scale(dpi, 5), row.top, value.left - scale(dpi, 6), row.bottom};
     DrawTextW(dc, label.c_str(), -1, &name, DT_LEFT | DT_END_ELLIPSIS | format);
   }
 
@@ -574,6 +750,7 @@ HICON makeTrayIcon(double percent, COLORREF colour) {
   return icon;
 }
 
+// The tray icon and its tip are about this PC only.
 void fillTrayData(NOTIFYICONDATAW& data) {
   data = NOTIFYICONDATAW{};
   data.cbSize = sizeof(data);
@@ -583,23 +760,24 @@ void fillTrayData(NOTIFYICONDATAW& data) {
   data.uCallbackMessage = kTrayMessage;
   data.hIcon = g.trayIcon;
 
+  const Sample& sample = g.cpu.sample;
   std::wstring tip = kAppName;
-  if (g.haveSample) {
+  if (g.cpu.haveSample) {
     wchar_t line[96];
-    swprintf(line, 96, L"CPU %.0f%%", g.sample.total);
+    swprintf(line, 96, L"CPU %.0f%%", sample.total);
     tip = line;
-    for (size_t i = 0; i < g.sample.groups.size() && i < 3; ++i) {
+    for (size_t i = 0; i < sample.groups.size() && i < 3; ++i) {
       wchar_t value[24];
-      formatPercent(value, 24, g.sample.groups[i].percent);
-      tip += L"\n" + groupLabel(g.sample.groups[i]) + L"  " + value;
+      formatPercent(value, 24, sample.groups[i].percent, sample.cpuCount);
+      tip += L"\n" + groupLabel(sample.groups[i]) + L"  " + value;
     }
   }
   wcsncpy(data.szTip, tip.c_str(), ARRAYSIZE(data.szTip) - 1);
 }
 
 void updateTray(bool add) {
-  HICON fresh = makeTrayIcon(g.haveSample ? g.sample.total : 0.0,
-                             g.alert ? kHot : loadColour(g.sample.total));
+  HICON fresh = makeTrayIcon(g.cpu.haveSample ? g.cpu.sample.total : 0.0,
+                             g.cpu.alert ? kHot : loadColour(g.cpu.sample.total));
   HICON stale = g.trayIcon;
   if (fresh) g.trayIcon = fresh;
 
@@ -619,26 +797,29 @@ void removeTray() {
   g.trayIcon = nullptr;
 }
 
-void showBalloon(const wchar_t* title, const std::wstring& info) {
+// `remote`: the PC the news is about, null for this one.
+void showBalloon(std::wstring title, const Remote* remote, const std::wstring& info) {
+  if (remote) title += L" on " + remoteTitle(*remote);
   NOTIFYICONDATAW data;
   fillTrayData(data);
   data.uFlags |= NIF_INFO;
   data.dwInfoFlags = NIIF_WARNING;
-  wcsncpy(data.szInfoTitle, title, ARRAYSIZE(data.szInfoTitle) - 1);
+  wcsncpy(data.szInfoTitle, title.c_str(), ARRAYSIZE(data.szInfoTitle) - 1);
   wcsncpy(data.szInfo, info.c_str(), ARRAYSIZE(data.szInfo) - 1);
   Shell_NotifyIconW(NIM_MODIFY, &data);
 }
 
-void showNotification() {
+void showNotification(const CpuPanel& panel) {
+  const Sample& sample = panel.sample;
   wchar_t message[200];
-  swprintf(message, 200, L"CPU at %.0f%% for %d s.", g.sample.total, g.settings.alertSeconds);
+  swprintf(message, 200, L"CPU at %.0f%% for %d s.", sample.total, g.settings.alertSeconds);
   std::wstring info = message;
-  if (!g.sample.groups.empty()) {
+  if (!sample.groups.empty()) {
     wchar_t value[24];
-    formatPercent(value, 24, g.sample.groups[0].percent);
-    info += L" Busiest: " + groupLabel(g.sample.groups[0]) + L" (" + value + L").";
+    formatPercent(value, 24, sample.groups[0].percent, sample.cpuCount);
+    info += L" Busiest: " + groupLabel(sample.groups[0]) + L" (" + value + L").";
   }
-  showBalloon(L"High CPU load", info);
+  showBalloon(L"High CPU load", panel.remote, info);
 }
 
 // ---------------------------------------------------------------- window state
@@ -654,70 +835,107 @@ void applyWindowStyle(HWND hwnd) {
                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 }
 
-// Both windows share always on top, click-through and opacity.
+// All windows share always on top, click-through and opacity.
 void applyWindowStyle() {
-  applyWindowStyle(g.hwnd);
-  applyWindowStyle(g.hwndDrives);
+  forEachWindow([](HWND hwnd) { applyWindowStyle(hwnd); });
 }
 
-void placeDefault() {
-  RECT work{};
-  SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-  const SIZE size = widgetSize();
-  g.settings.x = work.right - size.cx - scale(16);
-  g.settings.y = work.top + scale(16);
-}
+// This PC: the top right corner of the screen. Another PC: beside the widget, one
+// column each, to the left as long as there is room.
+void placeDefault(CpuPanel& panel) {
+  if (!panel.remote) {
+    RECT work{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    const SIZE size = panelSize(panel);
+    *panel.x = work.right - size.cx - scale(panel.dpi, 16);
+    *panel.y = work.top + scale(panel.dpi, 16);
+    return;
+  }
 
-// Keeps the saved position if a monitor still shows it, else moves to the default.
-void ensureOnScreen() {
-  const SIZE size = widgetSize();
-  RECT rc{g.settings.x, g.settings.y, g.settings.x + size.cx, g.settings.y + size.cy};
-  if (g.settings.x == kNoPosition || !MonitorFromRect(&rc, MONITOR_DEFAULTTONULL)) placeDefault();
-}
-
-void layoutWindow() {
-  const SIZE size = widgetSize();
-  SetWindowPos(g.hwnd, nullptr, g.settings.x, g.settings.y, size.cx, size.cy,
-               SWP_NOZORDER | SWP_NOACTIVATE);
-  InvalidateRect(g.hwnd, nullptr, FALSE);
-}
-
-// Below the widget, or above it where there is no room below.
-void placeDrivesDefault() {
-  const SIZE widget = widgetSize();
-  const SIZE size = drivesSize();
-  g.settings.drivesX = g.settings.x;
-  g.settings.drivesY = g.settings.y + widget.cy + scale(8);
-
+  int column = 1;
+  for (const auto& remote : g.remotes) {
+    if (remote.get() == panel.remote) break;
+    ++column;
+  }
+  const int step = panelSize(g.cpu).cx + scale(g.cpu.dpi, 8);
+  int toTheLeft = column;  // columns that fit between the widget and the edge of its monitor
   MONITORINFO info{};
   info.cbSize = sizeof(info);
   const POINT corner{g.settings.x, g.settings.y};
+  if (GetMonitorInfoW(MonitorFromPoint(corner, MONITOR_DEFAULTTONEAREST), &info))
+    toTheLeft = std::max(0, static_cast<int>(g.settings.x - info.rcWork.left) / step);
+  *panel.x = column <= toTheLeft ? g.settings.x - column * step
+                                 : g.settings.x + (column - toTheLeft) * step;
+  *panel.y = g.settings.y;
+}
+
+// Below the CPU window of the same PC, or above it where there is no room below.
+void placeDefault(DrivesPanel& panel) {
+  const CpuPanel& owner = panel.remote ? panel.remote->cpu : g.cpu;
+  const SIZE above = panelSize(owner);
+  const SIZE size = panelSize(panel);
+  const int gap = scale(owner.dpi, 8);
+  *panel.x = *owner.x;
+  *panel.y = *owner.y + above.cy + gap;
+
+  MONITORINFO info{};
+  info.cbSize = sizeof(info);
+  const POINT corner{*owner.x, *owner.y};
   if (GetMonitorInfoW(MonitorFromPoint(corner, MONITOR_DEFAULTTONEAREST), &info) &&
-      g.settings.drivesY + size.cy > info.rcWork.bottom &&
-      g.settings.y - size.cy - scale(8) >= info.rcWork.top)
-    g.settings.drivesY = g.settings.y - size.cy - scale(8);
+      *panel.y + size.cy > info.rcWork.bottom && *owner.y - size.cy - gap >= info.rcWork.top)
+    *panel.y = *owner.y - size.cy - gap;
 }
 
-void ensureDrivesOnScreen() {
-  const SIZE size = drivesSize();
-  RECT rc{g.settings.drivesX, g.settings.drivesY, g.settings.drivesX + size.cx,
-          g.settings.drivesY + size.cy};
-  if (g.settings.drivesX == kNoPosition || !MonitorFromRect(&rc, MONITOR_DEFAULTTONULL))
-    placeDrivesDefault();
+// Keeps the saved position if a monitor still shows it, else moves to the default.
+template <class Panel>
+void ensureOnScreen(Panel& panel) {
+  const SIZE size = panelSize(panel);
+  RECT rc{*panel.x, *panel.y, *panel.x + size.cx, *panel.y + size.cy};
+  if (*panel.x == kNoPosition || !MonitorFromRect(&rc, MONITOR_DEFAULTTONULL)) placeDefault(panel);
 }
 
-void layoutDrives() {
-  const SIZE size = drivesSize();
-  SetWindowPos(g.hwndDrives, nullptr, g.settings.drivesX, g.settings.drivesY, size.cx, size.cy,
+template <class Panel>
+void layout(Panel& panel) {
+  const SIZE size = panelSize(panel);
+  SetWindowPos(panel.hwnd, nullptr, *panel.x, *panel.y, size.cx, size.cy,
                SWP_NOZORDER | SWP_NOACTIVATE);
-  InvalidateRect(g.hwndDrives, nullptr, FALSE);
+  InvalidateRect(panel.hwnd, nullptr, FALSE);
 }
 
-// Shows or hides both windows as the settings say.
+// A new window: finds its place, and the DPI and the fonts for the monitor there.
+template <class Panel>
+void setUp(Panel& panel) {
+  ensureOnScreen(panel);  // needs a first guess of the DPI: 96
+  SetWindowPos(panel.hwnd, nullptr, *panel.x, *panel.y, 0, 0,
+               SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+  panel.dpi = GetDpiForWindow(panel.hwnd);  // now of the monitor the window is on
+  createFonts(panel);
+  ensureOnScreen(panel);
+  layout(panel);
+}
+
+HWND createWindow(const wchar_t* className, const wchar_t* title, void* panel) {
+  HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE, className, title,
+                              WS_POPUP, 0, 0, 100, 100, nullptr, nullptr, g.instance, nullptr);
+  if (!hwnd) return nullptr;
+  SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(panel));
+  // Rounded corners on Windows 11; ignored on Windows 10.
+  const DWORD roundCorners = 2;  // DWMWCP_ROUND
+  DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &roundCorners,
+                        sizeof(roundCorners));
+  return hwnd;
+}
+
+// Shows or hides all windows as the settings say.
 void showWindows() {
   const Settings& s = g.settings;
-  ShowWindow(g.hwnd, s.visible ? SW_SHOWNOACTIVATE : SW_HIDE);
-  ShowWindow(g.hwndDrives, s.visible && s.drives ? SW_SHOWNOACTIVATE : SW_HIDE);
+  auto show = [](HWND hwnd, bool on) { ShowWindow(hwnd, on ? SW_SHOWNOACTIVATE : SW_HIDE); };
+  show(g.cpu.hwnd, s.visible);
+  show(g.disks.hwnd, s.visible && s.drives);
+  for (const auto& remote : g.remotes) {
+    show(remote->cpu.hwnd, s.visible && remote->show);
+    show(remote->disks.hwnd, s.visible && remote->drives);
+  }
   if (s.visible) applyWindowStyle();
 }
 
@@ -730,31 +948,35 @@ void restartTimer() { SetTimer(g.hwnd, kTimerId, static_cast<UINT>(g.settings.in
 
 // ---------------------------------------------------------------- sampling
 
+// The panel has a new sample: history, early warning, repaint.
+void sampleArrived(CpuPanel& panel) {
+  panel.haveSample = true;
+  panel.history.push_back(panel.sample.total);
+  while (panel.history.size() > kHistory) panel.history.pop_front();
+
+  if (panel.sample.total >= g.settings.alertPercent) {
+    const ULONGLONG now = GetTickCount64();
+    if (panel.highSince == 0) panel.highSince = now;
+    panel.alert = now - panel.highSince >= static_cast<ULONGLONG>(g.settings.alertSeconds) * 1000;
+  } else {
+    panel.highSince = 0;
+    panel.alert = false;
+    panel.notified = false;
+  }
+
+  if (!panel.remote) updateTray(false);
+  if (panel.alert && g.settings.notify && !panel.notified) {
+    panel.notified = true;
+    showNotification(panel);
+  }
+  if (g.settings.visible) InvalidateRect(panel.hwnd, nullptr, FALSE);
+}
+
 void tick() {
   Sample fresh;
   if (!g.sampler.sample(fresh)) return;
-  g.sample = std::move(fresh);
-  g.haveSample = true;
-
-  g.history.push_back(g.sample.total);
-  while (g.history.size() > kHistory) g.history.pop_front();
-
-  if (g.sample.total >= g.settings.alertPercent) {
-    const ULONGLONG now = GetTickCount64();
-    if (g.highSince == 0) g.highSince = now;
-    g.alert = now - g.highSince >= static_cast<ULONGLONG>(g.settings.alertSeconds) * 1000;
-  } else {
-    g.highSince = 0;
-    g.alert = false;
-    g.notified = false;
-  }
-
-  updateTray(false);
-  if (g.alert && g.settings.notify && !g.notified) {
-    g.notified = true;
-    showNotification();
-  }
-  if (g.settings.visible) InvalidateRect(g.hwnd, nullptr, FALSE);
+  g.cpu.sample = std::move(fresh);
+  sampleArrived(g.cpu);
 }
 
 // ---------------------------------------------------------------- drives
@@ -762,34 +984,34 @@ void tick() {
 // Called on the monitor's thread.
 void drivesChanged() { PostMessageW(g.hwnd, kDrivesMessage, 0, 0); }
 
-// A notification when Windows starts to report a drive as not healthy, also
-// while the windows are hidden. Once per drive and state.
-void checkDriveHealth() {
+// A notification when a drive starts to be reported as not healthy, also while
+// the windows are hidden. Once per drive and state.
+void checkDriveHealth(DrivesPanel& panel) {
   bool present[26] = {};
   std::wstring info;
-  for (const DriveInfo& drive : g.drives) {
+  for (const DriveInfo& drive : panel.drives) {
     const int index = drive.letter - L'A';
     if (index < 0 || index >= 26) continue;
     present[index] = true;
     if (drive.health == DriveHealth::Unknown) continue;  // a query failed: keep what was seen
-    if (drive.health >= DriveHealth::Warning && drive.health != g.healthSeen[index]) {
+    if (drive.health >= DriveHealth::Warning && drive.health != panel.healthSeen[index]) {
       if (!info.empty()) info += L"\n";
       info += std::wstring{drive.letter, L':', L' '} + healthName(drive.health);
       if (!drive.problem.empty()) info += L", " + drive.problem;
       if (!drive.device.empty()) info += L" (" + drive.device + L")";
     }
-    g.healthSeen[index] = drive.health;
+    panel.healthSeen[index] = drive.health;
   }
   for (int i = 0; i < 26; ++i)
-    if (!present[i]) g.healthSeen[i] = DriveHealth::Unknown;
-  if (!info.empty()) showBalloon(L"Drive health", info);
+    if (!present[i]) panel.healthSeen[i] = DriveHealth::Unknown;
+  if (!info.empty()) showBalloon(L"Drive health", panel.remote, info);
 }
 
 void onDrivesChanged() {
   if (!g.settings.drives) return;
-  g.drives = currentDrives();
-  checkDriveHealth();
-  layoutDrives();  // the number of rows may have changed
+  g.disks.drives = currentDrives();
+  checkDriveHealth(g.disks);
+  layout(g.disks);  // the number of rows may have changed
 }
 
 void setDrives(bool on) {
@@ -804,13 +1026,190 @@ void setDrives(bool on) {
   showWindows();
 }
 
+// ---------------------------------------------------------------- other PCs
+
+// Called on the thread that watches the PC.
+void remoteChanged(int id, RemoteEvent what) {
+  PostMessageW(g.hwnd, kRemoteMessage, static_cast<WPARAM>(id), static_cast<LPARAM>(what));
+}
+
+// The PC is not connected, or no longer: its windows show nothing but its name.
+// What the drives' health was stays known, so that the same warning does not
+// come again with every new connection.
+void setOffline(Remote& remote) {
+  remote.connected = false;
+  CpuPanel& cpu = remote.cpu;
+  cpu.sample = Sample{};
+  cpu.haveSample = false;
+  cpu.history.clear();
+  cpu.highSince = 0;
+  cpu.alert = false;
+  cpu.notified = false;
+  remote.disks.drives.clear();
+  layout(remote.disks);
+  InvalidateRect(cpu.hwnd, nullptr, FALSE);
+}
+
+void onRemoteChanged(int id, RemoteEvent what) {
+  Remote* found = nullptr;
+  for (const auto& remote : g.remotes)
+    if (remote->watch == id) found = remote.get();
+  RemoteData data;
+  if (!found || !readRemote(id, data)) return;  // removed in the meantime
+  Remote& remote = *found;
+
+  switch (what) {
+    case RemoteEvent::Connection:
+      if (!data.host.empty()) remote.host = data.host;
+      if (data.connected) {
+        remote.connected = true;
+        layout(remote.disks);  // room for "Reading drives"
+        InvalidateRect(remote.cpu.hwnd, nullptr, FALSE);
+      } else {
+        setOffline(remote);
+      }
+      break;
+    case RemoteEvent::Sample:
+      if (!data.haveSample || !remote.connected) break;
+      remote.cpu.sample = std::move(data.sample);
+      sampleArrived(remote.cpu);
+      break;
+    case RemoteEvent::Drives:
+      if (!data.haveDrives || !remote.connected) break;
+      remote.disks.drives = std::move(data.drives);
+      checkDriveHealth(remote.disks);
+      layout(remote.disks);
+      break;
+  }
+}
+
+// A PC is watched as long as one of its windows is wanted, also while all
+// windows are hidden: the notifications still come.
+void syncRemote(Remote& remote) {
+  const bool wanted = remote.show || remote.drives;
+  if (wanted && !remote.watch) {
+    remote.watch = watchRemote(remote.address, remoteChanged);
+  } else if (!wanted && remote.watch) {
+    unwatchRemote(remote.watch);
+    remote.watch = 0;
+    setOffline(remote);
+  }
+}
+
+// Creates the two windows of a PC that is in the list, and starts watching it.
+bool openRemote(Remote& remote) {
+  remote.cpu.remote = remote.disks.remote = &remote;
+  remote.cpu.x = &remote.x;
+  remote.cpu.y = &remote.y;
+  remote.disks.x = &remote.drivesX;
+  remote.disks.y = &remote.drivesY;
+  remote.cpu.hwnd = createWindow(kRemoteClassName, (L"CpuWidget " + remote.address).c_str(), &remote.cpu);
+  remote.disks.hwnd =
+      createWindow(kDrivesClassName, (L"CpuWidget drives " + remote.address).c_str(), &remote.disks);
+  if (!remote.cpu.hwnd || !remote.disks.hwnd) return false;
+  setUp(remote.cpu);
+  setUp(remote.disks);  // after the CPU window: its default place is below that
+  syncRemote(remote);
+  return true;
+}
+
+void closeRemote(Remote& remote) {
+  if (remote.watch) unwatchRemote(remote.watch);
+  remote.watch = 0;
+  if (remote.cpu.hwnd) DestroyWindow(remote.cpu.hwnd);
+  if (remote.disks.hwnd) DestroyWindow(remote.disks.hwnd);
+  deleteFonts(remote.cpu);
+  deleteFonts(remote.disks);
+}
+
+void addRemote(std::wstring address) {
+  const wchar_t* const blanks = L" \t";
+  address.erase(0, address.find_first_not_of(blanks));
+  address.erase(address.find_last_not_of(blanks) + 1);
+  if (address.empty() || g.remotes.size() >= kMaxRemotes) return;
+  for (const auto& remote : g.remotes)
+    if (_wcsicmp(remote->address.c_str(), address.c_str()) == 0) return;  // is in the list
+
+  g.remotes.push_back(std::make_unique<Remote>());
+  g.remotes.back()->address = address;
+  if (!openRemote(*g.remotes.back())) {
+    closeRemote(*g.remotes.back());
+    g.remotes.pop_back();
+    return;
+  }
+  g.settings.visible = 1;
+  showWindows();
+}
+
+INT_PTR CALLBACK addRemoteProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
+  switch (message) {
+    case WM_INITDIALOG:
+      SetWindowLongPtrW(dialog, DWLP_USER, lParam);
+      SendDlgItemMessageW(dialog, IDC_ADDRESS, EM_LIMITTEXT, 200, 0);
+      SetForegroundWindow(dialog);
+      return TRUE;
+
+    case WM_COMMAND:
+      if (LOWORD(wParam) == IDOK) {
+        wchar_t text[256] = L"";
+        GetDlgItemTextW(dialog, IDC_ADDRESS, text, ARRAYSIZE(text));
+        *reinterpret_cast<std::wstring*>(GetWindowLongPtrW(dialog, DWLP_USER)) = text;
+        EndDialog(dialog, IDOK);
+        return TRUE;
+      }
+      if (LOWORD(wParam) == IDCANCEL) {
+        EndDialog(dialog, IDCANCEL);
+        return TRUE;
+      }
+      break;
+  }
+  return FALSE;
+}
+
+// Asks for the name of a PC and adds it.
+void askForRemote() {
+  std::wstring address;
+  g.dialogOpen = true;
+  const INT_PTR answer = DialogBoxParamW(g.instance, MAKEINTRESOURCEW(IDD_ADDREMOTE), g.hwnd,
+                                         addRemoteProc, reinterpret_cast<LPARAM>(&address));
+  g.dialogOpen = false;
+  if (answer == IDOK) addRemote(address);
+}
+
+void onRemoteCommand(size_t index, UINT action) {
+  Remote& remote = *g.remotes[index];
+  switch (action) {
+    case kRemoteShow:
+      remote.show = !remote.show;
+      if (remote.show) g.settings.visible = 1;
+      break;
+    case kRemoteDrives:
+      remote.drives = !remote.drives;
+      if (remote.drives) g.settings.visible = 1;
+      break;
+    case kRemoteRemove:
+      closeRemote(remote);
+      g.remotes.erase(g.remotes.begin() + static_cast<ptrdiff_t>(index));
+      return;
+    default:
+      return;
+  }
+  syncRemote(remote);
+  showWindows();
+}
+
 // ---------------------------------------------------------------- menu
 
 void onCommand(UINT id) {
   Settings& s = g.settings;
-  if (id >= IDM_ROWS && id < IDM_ROWS + 100) {
+  if (id >= IDM_REMOTE && id < IDM_REMOTE + 4 * g.remotes.size()) {
+    onRemoteCommand((id - IDM_REMOTE) / 4, (id - IDM_REMOTE) % 4);
+  } else if (id >= IDM_REMOTEROWS && id <= IDM_REMOTEROWS + 20) {
+    s.remoteRows = static_cast<int>(id - IDM_REMOTEROWS);
+    for (const auto& remote : g.remotes) layout(remote->cpu);
+  } else if (id >= IDM_ROWS && id < IDM_ROWS + 100) {
     s.rows = static_cast<int>(id - IDM_ROWS);
-    layoutWindow();
+    layout(g.cpu);
   } else if (id >= IDM_INTERVAL && id < IDM_INTERVAL + ARRAYSIZE(kIntervals)) {
     s.intervalMs = kIntervals[id - IDM_INTERVAL];
     restartTimer();
@@ -827,7 +1226,7 @@ void onCommand(UINT id) {
         break;
       case IDM_DRIVEDETAILS:
         s.driveDetails = !s.driveDetails;
-        InvalidateRect(g.hwndDrives, nullptr, FALSE);
+        repaintAll();
         break;
       case IDM_TOPMOST:
         s.topmost = !s.topmost;
@@ -839,11 +1238,11 @@ void onCommand(UINT id) {
         break;
       case IDM_PERCORE:
         s.perCore = !s.perCore;
-        InvalidateRect(g.hwnd, nullptr, FALSE);
+        repaintAll();
         break;
       case IDM_DESCRIPTIONS:
         s.descriptions = !s.descriptions;
-        InvalidateRect(g.hwnd, nullptr, FALSE);
+        repaintAll();
         break;
       case IDM_NOTIFY:
         s.notify = !s.notify;
@@ -855,11 +1254,20 @@ void onCommand(UINT id) {
         ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr, SW_SHOWNORMAL);
         break;
       case IDM_RESETPOS:
-        placeDefault();
-        layoutWindow();
-        placeDrivesDefault();
-        layoutDrives();
+        placeDefault(g.cpu);
+        layout(g.cpu);
+        placeDefault(g.disks);
+        layout(g.disks);
+        for (const auto& remote : g.remotes) {
+          placeDefault(remote->cpu);
+          layout(remote->cpu);
+          placeDefault(remote->disks);
+          layout(remote->disks);
+        }
         if (!s.visible) setVisible(true);
+        break;
+      case IDM_ADDREMOTE:
+        askForRemote();
         break;
       case IDM_EXIT:
         DestroyWindow(g.hwnd);
@@ -872,6 +1280,7 @@ void onCommand(UINT id) {
 }
 
 void showMenu() {
+  if (g.dialogOpen) return;
   const Settings& s = g.settings;
   auto checked = [](bool on) { return static_cast<UINT>(MF_STRING | (on ? MF_CHECKED : 0)); };
 
@@ -892,12 +1301,42 @@ void showMenu() {
     AppendMenuW(rows, checked(s.rows == value), IDM_ROWS + value, label);
   }
 
+  // Other PCs: a submenu each, then what is common to them.
+  HMENU remotes = CreatePopupMenu();
+  for (size_t i = 0; i < g.remotes.size(); ++i) {
+    const Remote& remote = *g.remotes[i];
+    const UINT base = IDM_REMOTE + 4 * static_cast<UINT>(i);
+    HMENU one = CreatePopupMenu();
+    AppendMenuW(one, checked(remote.show), base + kRemoteShow, L"Show CPU");
+    AppendMenuW(one, checked(remote.drives), base + kRemoteDrives, L"Show drives");
+    AppendMenuW(one, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(one, MF_STRING, base + kRemoteRemove, L"Remove");
+    std::wstring label = remoteTitle(remote);
+    if (_wcsicmp(label.c_str(), remote.address.c_str()) != 0) label += L" (" + remote.address + L")";
+    if (!remote.watch)
+      label += L" \u2013 hidden";
+    else if (!remote.connected)
+      label += L" \u2013 offline";
+    AppendMenuW(remotes, MF_POPUP, reinterpret_cast<UINT_PTR>(one), label.c_str());
+  }
+  if (!g.remotes.empty()) AppendMenuW(remotes, MF_SEPARATOR, 0, nullptr);
+  HMENU remoteRows = CreatePopupMenu();
+  for (int value : kRemoteRowChoices) {
+    wchar_t label[16];
+    swprintf(label, 16, L"%d", value);
+    AppendMenuW(remoteRows, checked(s.remoteRows == value), IDM_REMOTEROWS + value, label);
+  }
+  AppendMenuW(remotes, MF_POPUP, reinterpret_cast<UINT_PTR>(remoteRows), L"Rows");
+  AppendMenuW(remotes, MF_STRING | (g.remotes.size() >= kMaxRemotes ? MF_GRAYED : 0), IDM_ADDREMOTE,
+              L"Add\u2026");
+
   HMENU menu = CreatePopupMenu();
   AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"CpuWidget " CPUWIDGET_VERSION);
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, checked(s.visible), IDM_SHOW, L"Show widget");
   AppendMenuW(menu, checked(s.drives), IDM_DRIVES, L"Show drives");
   AppendMenuW(menu, checked(s.driveDetails), IDM_DRIVEDETAILS, L"Show disk details");
+  AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(remotes), L"Remotes");
   AppendMenuW(menu, checked(s.topmost), IDM_TOPMOST, L"Always on top");
   AppendMenuW(menu, checked(s.clickThrough), IDM_CLICKTHROUGH, L"Click-through");
   AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(opacity), L"Opacity");
@@ -926,14 +1365,59 @@ void showMenu() {
 
 // ---------------------------------------------------------------- window procedures
 
-// The drives window: drag to move, click on a row for the disk details,
-// double click on a row to open the drive.
+// Remembers a press of the left button: whether it is a click or the start of
+// a drag shows only once the mouse moves or the button comes up.
+template <class Panel>
+void press(Panel& panel, HWND hwnd, LPARAM lParam) {
+  panel.pressed = true;
+  panel.pressPoint = POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+  SetCapture(hwnd);
+}
+
+// The mouse moved: if far enough from where it was pressed, Windows moves the window.
+template <class Panel>
+void drag(Panel& panel, HWND hwnd, LPARAM lParam) {
+  if (!panel.pressed) return;
+  const int dx = GET_X_LPARAM(lParam) - panel.pressPoint.x;
+  const int dy = GET_Y_LPARAM(lParam) - panel.pressPoint.y;
+  if (abs(dx) > GetSystemMetrics(SM_CXDRAG) || abs(dy) > GetSystemMetrics(SM_CYDRAG)) {
+    panel.pressed = false;
+    ReleaseCapture();
+    SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+  }
+}
+
+// The window was moved by the user, or to a monitor with another DPI.
+template <class Panel>
+void moved(Panel& panel, HWND hwnd) {
+  RECT rc;
+  GetWindowRect(hwnd, &rc);
+  *panel.x = rc.left;
+  *panel.y = rc.top;
+  saveSettings();
+}
+
+template <class Panel>
+void dpiChanged(Panel& panel, WPARAM wParam, LPARAM lParam) {
+  panel.dpi = HIWORD(wParam);
+  createFonts(panel);
+  const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
+  *panel.x = suggested->left;
+  *panel.y = suggested->top;
+  layout(panel);
+}
+
+// A drives window: drag to move, click on a row for the disk details, double
+// click on a row to open the drive (of this PC).
 LRESULT CALLBACK drivesProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+  DrivesPanel* const panel = reinterpret_cast<DrivesPanel*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  if (!panel) return DefWindowProcW(hwnd, message, wParam, lParam);
+
   switch (message) {
     case WM_PAINT: {
       PAINTSTRUCT ps;
       HDC dc = BeginPaint(hwnd, &ps);
-      paintDrives(dc);
+      paint(*panel, dc);
       EndPaint(hwnd, &ps);
       return 0;
     }
@@ -942,37 +1426,29 @@ LRESULT CALLBACK drivesProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       return 1;
 
     case WM_LBUTTONDOWN:
-      g.drivesPressed = true;
-      g.drivesPressPoint = POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-      SetCapture(hwnd);
+      press(*panel, hwnd, lParam);
       return 0;
 
     case WM_MOUSEMOVE:
-      if (g.drivesPressed) {
-        const int dx = GET_X_LPARAM(lParam) - g.drivesPressPoint.x;
-        const int dy = GET_Y_LPARAM(lParam) - g.drivesPressPoint.y;
-        if (abs(dx) > GetSystemMetrics(SM_CXDRAG) || abs(dy) > GetSystemMetrics(SM_CYDRAG)) {
-          g.drivesPressed = false;
-          ReleaseCapture();
-          SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
-        }
-      }
+      drag(*panel, hwnd, lParam);
       return 0;
 
     case WM_LBUTTONUP:
-      if (g.drivesPressed) {
-        g.drivesPressed = false;
+      if (panel->pressed) {
+        panel->pressed = false;
         ReleaseCapture();
-        if (driveAt(GET_Y_LPARAM(lParam))) onCommand(IDM_DRIVEDETAILS);
+        if (driveAt(*panel, GET_Y_LPARAM(lParam))) onCommand(IDM_DRIVEDETAILS);
       }
       return 0;
 
     case WM_CAPTURECHANGED:
-      g.drivesPressed = false;
+      panel->pressed = false;
       return 0;
 
     case WM_LBUTTONDBLCLK:
-      if (const DriveInfo* drive = driveAt(GET_Y_LPARAM(lParam))) {
+      if (panel->remote) {
+        press(*panel, hwnd, lParam);  // nothing to open: it is just a second click
+      } else if (const DriveInfo* drive = driveAt(*panel, GET_Y_LPARAM(lParam))) {
         onCommand(IDM_DRIVEDETAILS);  // undo what the first of the two clicks switched
         const wchar_t root[] = {drive->letter, L':', L'\\', 0};
         ShellExecuteW(nullptr, L"open", root, nullptr, nullptr, SW_SHOWNORMAL);
@@ -983,24 +1459,13 @@ LRESULT CALLBACK drivesProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       showMenu();
       return 0;
 
-    case WM_EXITSIZEMOVE: {
-      RECT rc;
-      GetWindowRect(hwnd, &rc);
-      g.settings.drivesX = rc.left;
-      g.settings.drivesY = rc.top;
-      saveSettings();
+    case WM_EXITSIZEMOVE:
+      moved(*panel, hwnd);
       return 0;
-    }
 
-    case WM_DPICHANGED: {
-      g.drivesDpi = HIWORD(wParam);
-      createDrivesFont();
-      const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
-      g.settings.drivesX = suggested->left;
-      g.settings.drivesY = suggested->top;
-      layoutDrives();
+    case WM_DPICHANGED:
+      dpiChanged(*panel, wParam, lParam);
       return 0;
-    }
 
     case WM_CLOSE:
       return 0;  // it goes with the main window
@@ -1008,6 +1473,71 @@ LRESULT CALLBACK drivesProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
   return DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
+// A CPU window, of this PC or another: drag to move, click on the rows to
+// switch between names and descriptions.
+LRESULT CALLBACK cpuProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+  CpuPanel* const panel = reinterpret_cast<CpuPanel*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  if (!panel) return DefWindowProcW(hwnd, message, wParam, lParam);
+
+  switch (message) {
+    case WM_PAINT: {
+      PAINTSTRUCT ps;
+      HDC dc = BeginPaint(hwnd, &ps);
+      paint(*panel, dc);
+      EndPaint(hwnd, &ps);
+      return 0;
+    }
+
+    case WM_ERASEBKGND:
+      return 1;
+
+    case WM_LBUTTONDOWN:
+      press(*panel, hwnd, lParam);
+      return 0;
+
+    case WM_MOUSEMOVE:
+      drag(*panel, hwnd, lParam);
+      return 0;
+
+    case WM_LBUTTONUP:
+      if (panel->pressed) {
+        panel->pressed = false;
+        ReleaseCapture();
+        if (GET_Y_LPARAM(lParam) >= rowsTop(*panel)) onCommand(IDM_DESCRIPTIONS);
+      }
+      return 0;
+
+    case WM_CAPTURECHANGED:
+      panel->pressed = false;
+      return 0;
+
+    case WM_LBUTTONDBLCLK:
+      if (GET_Y_LPARAM(lParam) >= rowsTop(*panel))
+        press(*panel, hwnd, lParam);  // on the rows it is just a second click
+      else if (!panel->remote)
+        onCommand(IDM_TASKMGR);  // double click on the header
+      return 0;
+
+    case WM_RBUTTONUP:
+      showMenu();
+      return 0;
+
+    case WM_EXITSIZEMOVE:
+      moved(*panel, hwnd);
+      return 0;
+
+    case WM_DPICHANGED:
+      dpiChanged(*panel, wParam, lParam);
+      return 0;
+
+    case WM_CLOSE:
+      if (panel->remote) return 0;  // it goes with the main window
+      break;
+  }
+  return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+// The main window is the CPU window of this PC; it also has the timer and the tray icon.
 LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
   if (message == g.taskbarCreated && g.taskbarCreated != 0) {
     updateTray(true);  // Explorer restarted: the icon is gone
@@ -1019,92 +1549,25 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       if (wParam == kTimerId) tick();
       return 0;
 
-    case WM_PAINT: {
-      PAINTSTRUCT ps;
-      HDC dc = BeginPaint(hwnd, &ps);
-      paint(dc);
-      EndPaint(hwnd, &ps);
-      return 0;
-    }
-
-    case WM_ERASEBKGND:
-      return 1;
-
-    // Left button: a click on the rows switches between names and descriptions,
-    // a drag anywhere moves the widget. Which one it is shows only once the
-    // mouse moves or the button comes up, so the press is remembered here.
-    case WM_LBUTTONDOWN:
-      g.pressed = true;
-      g.pressPoint = POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-      SetCapture(hwnd);
-      return 0;
-
-    case WM_MOUSEMOVE:
-      if (g.pressed) {
-        const int dx = GET_X_LPARAM(lParam) - g.pressPoint.x;
-        const int dy = GET_Y_LPARAM(lParam) - g.pressPoint.y;
-        if (abs(dx) > GetSystemMetrics(SM_CXDRAG) || abs(dy) > GetSystemMetrics(SM_CYDRAG)) {
-          g.pressed = false;
-          ReleaseCapture();
-          SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);  // let Windows move the window
-        }
-      }
-      return 0;
-
-    case WM_LBUTTONUP:
-      if (g.pressed) {
-        g.pressed = false;
-        ReleaseCapture();
-        if (GET_Y_LPARAM(lParam) >= rowsTop()) onCommand(IDM_DESCRIPTIONS);
-      }
-      return 0;
-
-    case WM_CAPTURECHANGED:
-      g.pressed = false;
-      return 0;
-
-    case WM_LBUTTONDBLCLK:
-      if (GET_Y_LPARAM(lParam) < rowsTop()) {
-        onCommand(IDM_TASKMGR);  // double click on the header
-      } else {
-        g.pressed = true;  // on the rows it is just a second click
-        g.pressPoint = POINT{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        SetCapture(hwnd);
-      }
-      return 0;
-
-    case WM_RBUTTONUP:
-      showMenu();
-      return 0;
-
-    case WM_EXITSIZEMOVE: {
-      RECT rc;
-      GetWindowRect(hwnd, &rc);
-      g.settings.x = rc.left;
-      g.settings.y = rc.top;
-      saveSettings();
-      return 0;
-    }
-
-    case WM_DPICHANGED: {
-      g.dpi = HIWORD(wParam);
-      createFonts();
-      const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
-      g.settings.x = suggested->left;
-      g.settings.y = suggested->top;
-      layoutWindow();
-      return 0;
-    }
-
     case WM_DISPLAYCHANGE:
-      ensureOnScreen();
-      layoutWindow();
-      ensureDrivesOnScreen();
-      layoutDrives();
+      ensureOnScreen(g.cpu);
+      layout(g.cpu);
+      ensureOnScreen(g.disks);
+      layout(g.disks);
+      for (const auto& remote : g.remotes) {
+        ensureOnScreen(remote->cpu);
+        layout(remote->cpu);
+        ensureOnScreen(remote->disks);
+        layout(remote->disks);
+      }
       return 0;
 
     case kDrivesMessage:
       onDrivesChanged();
+      return 0;
+
+    case kRemoteMessage:
+      onRemoteChanged(static_cast<int>(wParam), static_cast<RemoteEvent>(lParam));
       return 0;
 
     case WM_DEVICECHANGE:  // a stick was plugged in, a network drive mapped, ...
@@ -1130,13 +1593,14 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_DESTROY:
       KillTimer(hwnd, kTimerId);
       stopDriveMonitor(true);
-      DestroyWindow(g.hwndDrives);
       saveSettings();
+      for (const auto& remote : g.remotes) closeRemote(*remote);
+      DestroyWindow(g.disks.hwnd);
       removeTray();
       PostQuitMessage(0);
       return 0;
   }
-  return DefWindowProcW(hwnd, message, wParam, lParam);
+  return cpuProc(hwnd, message, wParam, lParam);
 }
 
 }  // namespace
@@ -1164,39 +1628,33 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_APP));
   wc.lpszClassName = kClassName;
   if (!RegisterClassExW(&wc)) return 1;
+  wc.lpfnWndProc = cpuProc;
+  wc.lpszClassName = kRemoteClassName;
+  if (!RegisterClassExW(&wc)) return 1;
   wc.lpfnWndProc = drivesProc;
   wc.lpszClassName = kDrivesClassName;
   if (!RegisterClassExW(&wc)) return 1;
 
+  g.cpu.x = &g.settings.x;
+  g.cpu.y = &g.settings.y;
+  g.disks.x = &g.settings.drivesX;
+  g.disks.y = &g.settings.drivesY;
+
   g.taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
-  g.hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE, kClassName,
-                           kAppName, WS_POPUP, 0, 0, 100, 100, nullptr, nullptr, instance, nullptr);
-  g.hwndDrives = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
-                                 kDrivesClassName, L"CpuWidget drives", WS_POPUP, 0, 0, 100, 100,
-                                 nullptr, nullptr, instance, nullptr);
-  if (!g.hwnd || !g.hwndDrives) return 1;
+  g.hwnd = g.cpu.hwnd = createWindow(kClassName, kAppName, &g.cpu);
+  g.disks.hwnd = createWindow(kDrivesClassName, L"CpuWidget drives", &g.disks);
+  if (!g.hwnd || !g.disks.hwnd) return 1;
 
-  // Rounded corners on Windows 11; ignored on Windows 10.
-  const DWORD roundCorners = 2;  // DWMWCP_ROUND
-  for (HWND hwnd : {g.hwnd, g.hwndDrives})
-    DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &roundCorners,
-                          sizeof(roundCorners));
-
-  ensureOnScreen();  // needs a first guess of the DPI: 96
-  SetWindowPos(g.hwnd, nullptr, g.settings.x, g.settings.y, 0, 0,
-               SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-  g.dpi = GetDpiForWindow(g.hwnd);  // now of the monitor the widget is on
-  createFonts();
-  ensureOnScreen();
-  layoutWindow();
-
-  ensureDrivesOnScreen();  // the same steps for the drives window
-  SetWindowPos(g.hwndDrives, nullptr, g.settings.drivesX, g.settings.drivesY, 0, 0,
-               SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-  g.drivesDpi = GetDpiForWindow(g.hwndDrives);
-  createDrivesFont();
-  ensureDrivesOnScreen();
-  layoutDrives();
+  setUp(g.cpu);
+  setUp(g.disks);  // after the widget: its default place is below that
+  for (size_t i = 0; i < g.remotes.size();) {
+    if (openRemote(*g.remotes[i])) {
+      ++i;
+    } else {
+      closeRemote(*g.remotes[i]);
+      g.remotes.erase(g.remotes.begin() + static_cast<ptrdiff_t>(i));
+    }
+  }
   applyWindowStyle();
 
   Sample ignored;
@@ -1212,9 +1670,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     DispatchMessageW(&msg);
   }
 
-  if (g.fontBig) DeleteObject(g.fontBig);
-  if (g.fontText) DeleteObject(g.fontText);
-  if (g.fontDrives) DeleteObject(g.fontDrives);
+  deleteFonts(g.cpu);
+  deleteFonts(g.disks);
   if (mutex) CloseHandle(mutex);
   return 0;
 }
