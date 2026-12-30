@@ -1,17 +1,18 @@
 # CpuWidget
 
-A small Windows tray program with a desktop widget. It shows the current CPU load
-and the processes that use the most CPU, grouped by name: twelve `cl.exe` appear
+A small Windows tray program with a desktop widget. It shows the current CPU load,
+the memory in use and the processes that use the most of either, grouped by name: twelve `cl.exe` appear
 as one line, `cl ×12`.
 
 It is meant for keeping an eye on compilations and for noticing early when
 something starts to hog the CPU, without opening Task Manager.
 
 An optional second window lists the local and the mapped network drives with
-their free space and health, as "This PC" in Explorer does.
+their free space, activity and health. A third one shows the traffic of each
+network interface.
 
 It can also watch other PCs, a server that nobody is logged on to for example:
-each gets the same two windows, CPU and drives. On such a PC runs
+each gets the same three windows: CPU, drives and network. On such a PC runs
 `CpuWidgetAgent.exe`, a small Windows service that sends the figures.
 
 Two exes, each on its own: no installer, no DLLs. Windows 10 or 11, x64.
@@ -23,38 +24,46 @@ Start `CpuWidget.exe`. A widget appears in the top right corner and an icon in t
 | --- | --- | --- |
 | Widget | Drag | Move it; the position is remembered |
 | Widget | Right click | Menu |
-| Widget | Click on the rows | Switch between exe names and descriptions |
+| Widget | Click on the memory line or the rows | Switch the rows between CPU and memory use |
 | Widget | Double click on the header | Open Task Manager |
 | Drives window | Drag | Move it; the position is remembered |
 | Drives window | Right click | Menu |
-| Drives window | Click on a row | Switch between free space and disk details |
+| Drives window | Click on a row | Go on from free space to activity to disk details |
 | Drives window | Double click on a row | Open the drive in Explorer |
+| Network window | Drag | Move it; the position is remembered |
+| Network window | Right click | Menu |
+| Network window | Click | Switch between traffic and details of the interface |
 | Window of another PC | Drag, right click, click on a row | As in the window of this PC |
 | Tray icon | Left click | Show or hide all windows |
 | Tray icon | Right click | Menu |
 | Tray icon | Hover | Total load and the three busiest groups |
 
-The widget shows the total load as a number, a graph of the last 60 samples, and
-one row per group with its share. The tray icon is a bar as high as the load.
+The widget shows the total load as a number, a graph of the last 60 samples, a
+line with the RAM in use, and one row per group with its share of the CPU or, after
+a click, the memory it uses. A group is listed by the description stored in its exe
+(`Microsoft Defender Antimalware Service` instead of `MsMpEng`), as Task Manager
+does; an exe without a description keeps its name. The tray icon is a bar as high as the load.
 
-Colours: green below 60 %, amber from 60 %, red from 85 %.
+Colours: green below 60 %, amber from 60 %, red from 85 %. The bar of the memory
+line: amber from 75 %, red from 90 %.
 
 ### Menu
 - The first line shows the version.
 - **Show widget**, **Always on top**, **Opacity**. They apply to all windows.
 - **Show drives**: the drives window (see below). Off by default.
-- **Show disk details**: the rows of the drives window show the disk instead of
-  the free space. The same as a click on a row.
+- **Drives show**: free space, activity or disk details. The same as clicks on a row.
+- **Show network**: the network window (see below). Off by default.
+- **Show network details**: its rows show the hardware and the speed of the link
+  instead of the traffic. The same as a click in it.
 - **Remotes**: the other PCs that are watched (see below).
 - **Click-through**: mouse clicks pass through the windows. Use the tray icon to get the menu back.
 - **Refresh every**: 0.5, 1, 2 or 5 seconds.
 - **Rows**: how many groups to list.
-- **Show descriptions**: list each group by the description stored in its exe
-  (`Microsoft Defender Antimalware Service` instead of `MsMpEng`), as Task Manager does.
-  The same as a click on the rows. An exe without a description keeps its name.
+- **Rows by memory use**: list the groups that use the most memory instead of CPU.
+  The same as a click on the rows.
 - **Percent of one core**: show the rows as in `top` on Linux, where 100 % is one
   fully used core. Otherwise 100 % is the whole machine.
-- **Notify on sustained high load**: a tray notification when the alert starts (see below).
+- **Notify on high load or low memory**: a tray notification when an alert starts (see below).
 - **Start with Windows**: adds or removes a value under
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 - **Open Task Manager**, **Reset position**, **Exit**.
@@ -62,8 +71,13 @@ Colours: green below 60 %, amber from 60 %, red from 85 %.
 ### Early warning
 When the total load stays at or above `AlertPercent` (85) for `AlertSeconds` (20),
 the big number and the tray icon turn red until the load drops again. With
-**Notify on sustained high load** on, a notification also names the busiest group.
+**Notify on high load or low memory** on, a notification also names the busiest group.
 It is off by default, because a long build would trigger it every time.
+
+Windows promises programs memory up to the commit limit: RAM and page file
+together. When it is reached, programs fail, even if RAM is free. From 90 % of the
+limit the memory line says so in amber, `RAM · commit 93%`, from 95 % in red. At
+95 % the same menu entry gives a notification that names the largest group.
 
 ### Drives window
 One row per drive with a letter: hard disks, sticks and card readers with a
@@ -72,6 +86,8 @@ A new window appears below the widget; it is as wide and moves on its own.
 
 - The bar shows how full the drive is: green, amber from 75 %, red from 90 %
   (where Explorer turns red). The number is the free space.
+- The thin line along the lower edge of the bar is the activity: how much of the
+  time the drive had something to do. Green, amber from 60 %, red from 85 %.
 - The strip at the left end of a row is the health of the disk the drive lies on:
   green healthy, amber warning, red unhealthy, grey unknown. Network drives and
   RAM disks have none.
@@ -90,13 +106,27 @@ Health is the worse of two sources:
   | NVMe | spare low, too hot, backup failed, any media error, 90 % or more worn | reliability degraded, read-only |
   | SATA | any reallocated, pending or uncorrectable sector | failure predicted by the disk |
 
-With **Show disk details** a row shows the model of the disk (for a network
+With **Activity** a row shows what is read (R) and written (W) per second, and the
+bar how busy the drive is. Network drives and most RAM disks have no such figures;
+they go on showing their free space.
+
+With **Disk details** a row shows the model of the disk (for a network
 drive the share), its temperature and how worn an SSD is, and the bar shows the
 wear. In place of these stands the reason, if the disk is not healthy.
 
 Local drives are read every 15 seconds, network drives every 2 minutes, the
 disks' values every 5 minutes, the status of Windows every 30 minutes, and all of
 them when a drive is plugged in, removed or mapped.
+
+### Network window
+One row per connected network interface: network cards first, then virtual ones
+(VPN, Hyper-V). A new window appears below the drives window or the widget.
+
+- The arrows are what is received (down) and sent (up) per second, in bytes as for
+  the drives: 1 Gbps is about 119 MB per second.
+- The bar is the share of the link's speed, of the busier of the two directions.
+- With details a row shows the name of the hardware and the speed of the link.
+- An interface that is plugged in appears within 5 seconds.
 
 ### Other PCs
 On the PC to be watched, copy `CpuWidgetAgent.exe` into a folder that is not in
@@ -113,18 +143,20 @@ firewall rule for it, and starts it. Nobody has to be logged on.
 Then on the PC with the widget: menu > **Remotes** > **Add…**, and enter the
 name or the IP address of the other PC. Up to 8 PCs can be added.
 
-- Each PC gets a CPU window and a drives window. They show the name of the PC
+- Each PC gets a CPU window and a drives window, and a network window if you turn
+  it on. They show the name of the PC
   and otherwise look and behave like those of this PC. New ones appear beside
   the widget; each moves on its own and keeps its place.
-- **Remotes** has an entry per PC with **Show CPU**, **Show drives** and
-  **Remove**, and **Rows** for the CPU windows of all other PCs. With 0 rows
-  such a window shows only the number and the graph.
+- **Remotes** has an entry per PC with **Show CPU**, **Show drives**,
+  **Show network** and **Remove**, and **Rows** for the CPU windows of all other PCs. With 0 rows
+  such a window shows only the number, the graph and the memory line.
 - While a PC does not answer, its windows say `offline`. The widget tries again
   every 5 seconds.
 - The early warning and the drive health notifications work for the other PCs
   too and name the PC. The tray icon and its tip are about this PC only.
-- **Show descriptions**, **Percent of one core** and **Show disk details** apply
-  to all windows. A double click opens nothing in the windows of another PC.
+- Memory, activity and network need an agent of version 1.2 or later. With an older
+  one the widget shows the rest: replace the exe and run `install` again.
+- What the rows show and **Percent of one core** apply to all windows. A double click opens nothing in the windows of another PC.
 
 The agent:
 
@@ -151,7 +183,8 @@ The agent:
   once a second while a widget is connected and nothing otherwise.
 - The agent only sends; it reads nothing that comes in over the network. What it
   sends is not encrypted and there is no password: a PC that `--allow` lets in
-  can read the load, the process names and the drives of the PC, and so can
+  can read the load, the process names, the drives and the names and the traffic of
+  the network interfaces of the PC, and so can
   someone in your network who takes over the address of such a PC.
 
 ### Settings
@@ -186,9 +219,14 @@ exes and the first line of the menu.
   every process with its CPU time. The widget compares this with the previous
   snapshot and sums the differences by image name. No admin rights are needed,
   and system processes are included.
+- The memory of a group is the private working set of its processes, from the same
+  snapshot. The totals come from `GlobalMemoryStatusEx`.
 - The total comes from `GetSystemTimes`.
+- Activity comes from the counters Windows keeps per volume
+  (`IOCTL_DISK_PERFORMANCE`) and per network interface (`GetIfEntry2`), read once
+  per refresh while the window is on. No admin rights are needed.
 - Descriptions come from the version resource of the exe. Each name is looked up
-  once, when it first appears in a row while descriptions are shown, and then kept
+  once, when it first appears in a row, and then kept
   in memory.
 
 - Drives are read on a second thread, so a network drive that hangs does not
@@ -197,9 +235,10 @@ exes and the first line of the menu.
   own values are the NVMe health log (`IOCTL_STORAGE_QUERY_PROPERTY`) and the
   SMART attributes of SATA disks (`IOCTL_STORAGE_PREDICT_FAILURE`). None of this
   needs admin rights.
-- The agent measures in the same way and sends one line of text per second over
-  TCP to each widget that has connected: the total and the 12 busiest groups with
-  their descriptions. The drives follow when they change. The widget has one
+- The agent measures in the same way and sends a few lines of text per second over
+  TCP to each widget that has connected: the total, the 12 busiest and the 12 largest
+  groups with their descriptions, the memory, and the activity of the drives and
+  the network interfaces. The drives follow when they change. The widget has one
   thread per PC, which connects, reads, and connects again when nothing has come
   for 15 seconds. `src/Wire.h` describes the lines.
 
@@ -209,6 +248,10 @@ exes and the first line of the menu.
   A shorter refresh interval reduces this.
 - The total is based on CPU time. Task Manager's headline figure uses a different
   counter and can read a few percent higher.
+- Memory that belongs to no process (the file cache, drivers) is in the RAM total but
+  in no row, and memory that processes share is not counted in the rows.
+- Traffic through a Hyper-V switch shows twice: at the network card and at the
+  virtual interface.
 - Time spent in interrupts counts in the total but belongs to no process.
 - Processes are grouped by name only, so unrelated programs with the same exe
   name share a row.
@@ -229,6 +272,7 @@ exes and the first line of the menu.
 | Path | What |
 | --- | --- |
 | `src/Sampler.h`, `.cpp` | Measuring; no UI |
+| `src/Activity.h`, `.cpp` | Transfer rates of the drives and the network interfaces; no UI |
 | `src/Descriptions.h`, `.cpp` | File description per exe name, cached |
 | `src/Drives.h`, `.cpp` | Free space and health of the drives, on its own thread; no UI |
 | `src/Wire.h`, `.cpp` | The lines the agent sends and the widget reads |

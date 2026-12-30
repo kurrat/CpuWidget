@@ -1,5 +1,5 @@
-// CpuWidgetAgent — measures this PC and sends its CPU load and its drives to the
-// CpuWidget of another PC. Meant to run as a Windows service on a PC nobody is
+// CpuWidgetAgent — measures this PC and sends its CPU load, memory, drives and
+// network activity to the CpuWidget of another PC. Meant to run as a Windows service on a PC nobody is
 // logged on to; it installs and removes that service itself. No windows.
 
 #include <windows.h>
@@ -8,7 +8,9 @@
 #include <cstdlib>
 #include <cwchar>
 #include <string>
+#include <vector>
 
+#include "Activity.h"
 #include "Descriptions.h"
 #include "Drives.h"
 #include "Sampler.h"
@@ -21,7 +23,7 @@ namespace {
 const wchar_t kServiceName[] = L"CpuWidgetAgent";
 const wchar_t kDisplayName[] = L"CpuWidget Agent";
 const wchar_t kDescription[] =
-    L"Sends the CPU load and the state of the drives of this PC to CpuWidget on other PCs.";
+    L"Sends the load, the state of the drives and the network activity of this PC to CpuWidget on other PCs.";
 const wchar_t kAccount[] = L"NT AUTHORITY\\LocalService";  // it needs no rights
 const wchar_t kRuleName[] = L"CpuWidget Agent";
 const DWORD kIntervalMs = 1000;
@@ -66,7 +68,7 @@ int fail(const std::wstring& what, DWORD error = GetLastError()) {
 
 int usage() {
   say(L"CpuWidgetAgent " CPUWIDGET_VERSION
-      L" - sends the CPU load and the drives of this PC to CpuWidget on other PCs.\n"
+      L" - sends the load, the drives and the network activity of this PC to CpuWidget on other PCs.\n"
       L"\n"
       L"  CpuWidgetAgent install [--port N] [--allow ADDRESSES]\n"
       L"      Installs it as a service that starts with Windows, lets it through the\n"
@@ -92,6 +94,12 @@ int usage() {
 // Called on the drive monitor's thread.
 void drivesChanged() { shareDrives(wireDrives(currentDrives())); }
 
+// The rows a widget can show, with the descriptions it cannot look up itself.
+void prepare(std::vector<ProcGroup>& groups) {
+  if (groups.size() > kGroups) groups.resize(kGroups);
+  for (ProcGroup& group : groups) group.description = describeProcess(group.name, group.pid);
+}
+
 // Runs until g_stop is set. Nothing is measured while no widget is connected.
 int serve() {
   wchar_t host[MAX_COMPUTERNAME_LENGTH + 1] = L"";
@@ -100,6 +108,8 @@ int serve() {
   if (!startSharing(g_port, wireHello(host), g_allow)) return 1;
 
   Sampler sampler;
+  DiskActivity disks;
+  NetActivity network;
   bool watched = false;
   while (WaitForSingleObject(g_stop, kIntervalMs) == WAIT_TIMEOUT) {
     Sample sample;
@@ -111,14 +121,17 @@ int serve() {
     if (!watched) {  // the first widget has connected
       watched = true;
       sampler = Sampler();
+      disks = DiskActivity();
+      network = NetActivity();
       sampler.sample(sample);  // first snapshot: later ones are compared with it
       startDriveMonitor(drivesChanged);
       continue;
     }
     if (!sampler.sample(sample)) continue;
-    if (sample.groups.size() > kGroups) sample.groups.resize(kGroups);
-    for (ProcGroup& group : sample.groups) group.description = describeProcess(group.name, group.pid);
-    shareLine(wireSample(sample));
+    prepare(sample.groups);
+    prepare(sample.memory.groups);
+    shareLine(wireMemory(sample.memory) + wireSample(sample) +
+              wireDisks(disks.sample(localLetters(currentDrives()))) + wireNetwork(network.sample()));
   }
 
   stopDriveMonitor(true);

@@ -38,3 +38,6 @@ void refreshDrives();
 
 // The latest list, by drive letter.
 std::vector<DriveInfo> currentDrives();
+
+// The letters of those that are not network drives.
+std::wstring localLetters(const std::vector<DriveInfo>& drives);

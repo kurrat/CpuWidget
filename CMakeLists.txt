@@ -8,7 +8,7 @@ cmake_minimum_required(VERSION 3.25)
 # ---------------------------------------------------------------------------
 # The one place the version is set: it reaches the exe's version info and the tray menu
 # through version.h.
-project(CpuWidget VERSION 1.1.0 LANGUAGES CXX)
+project(CpuWidget VERSION 1.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -23,6 +23,7 @@ configure_file(src/version.h.in "${CMAKE_BINARY_DIR}/generated/version.h" @ONLY)
 
 add_executable(CpuWidget WIN32
   src/main.cpp
+  src/Activity.cpp
   src/Sampler.cpp
   src/Descriptions.cpp
   src/Drives.cpp
@@ -34,6 +35,7 @@ add_executable(CpuWidget WIN32
 # The agent: a console program without windows, run as a service.
 add_executable(CpuWidgetAgent
   src/agent.cpp
+  src/Activity.cpp
   src/Sampler.cpp
   src/Descriptions.cpp
   src/Drives.cpp
@@ -88,6 +90,7 @@ target_link_libraries(CpuWidget PRIVATE
   oleaut32
   wbemuuid  # WMI
   ws2_32    # the agents of other PCs
+  iphlpapi  # network activity
   user32
   gdi32
 )
@@ -110,5 +113,5 @@ target_link_libraries(CpuWidgetAgent PRIVATE
   oleaut32
   wbemuuid
   ws2_32    # the widgets that connect
-  iphlpapi  # the networks this PC is in
+  iphlpapi  # network activity, the networks this PC is in
 )

@@ -39,5 +39,6 @@ current CPU load and the processes using the most CPU, grouped by name.
 
 ## Later, if wanted
 - Per-group alert rules (e.g. one name above X cores for N seconds).
-- Memory or disk columns; click a row to end or inspect the group.
+- I/O per group (it is in the process snapshot); click a row to end or inspect the group.
+- Load per core as a strip of small bars; GPU load.
 - Light theme, configurable colours.

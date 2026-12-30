@@ -1,6 +1,7 @@
-// CpuWidget — tray icon + desktop widget showing CPU load and the busiest
-// processes, grouped by name, and a second window with the drives and how full
-// they are. The same two windows for each other PC that is watched.
+// CpuWidget — tray icon + desktop widget showing CPU load, memory use and the
+// processes using the most of either, grouped by name; a second window with the
+// drives, how full and how busy they are; a third with the network interfaces.
+// The same three windows for each other PC that is watched.
 // Windows, painting, tray, menu and settings.
 
 #include <windows.h>
@@ -18,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "Activity.h"
 #include "Descriptions.h"
 #include "Drives.h"
 #include "Remote.h"
@@ -30,6 +32,7 @@ namespace {
 const wchar_t kClassName[] = L"CpuWidgetWindow";
 const wchar_t kRemoteClassName[] = L"CpuWidgetRemote";
 const wchar_t kDrivesClassName[] = L"CpuWidgetDrives";
+const wchar_t kNetClassName[] = L"CpuWidgetNetwork";
 const wchar_t kAppName[] = L"CpuWidget";
 const wchar_t kSection[] = L"CpuWidget";
 const wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -41,14 +44,20 @@ const size_t kHistory = 60;
 const int kNoPosition = -100000;
 const size_t kMaxRemotes = 8;
 
+// Commit is what programs have been promised in RAM and page file. When it
+// reaches its limit, programs fail, even with RAM free.
+const double kCommitWarn = 90;  // percent of the limit
+const double kCommitAlert = 95;
+
 enum MenuId : UINT {
   IDM_SHOW = 100,
   IDM_DRIVES,
-  IDM_DRIVEDETAILS,
+  IDM_NETWORK,
+  IDM_NETWORKDETAILS,
   IDM_TOPMOST,
   IDM_CLICKTHROUGH,
   IDM_PERCORE,
-  IDM_DESCRIPTIONS,
+  IDM_MEMORYROWS,
   IDM_NOTIFY,
   IDM_AUTOSTART,
   IDM_TASKMGR,
@@ -59,10 +68,16 @@ enum MenuId : UINT {
   IDM_INTERVAL = 400,    // + index into kIntervals
   IDM_ROWS = 500,        // + row count
   IDM_REMOTEROWS = 600,  // + row count
+  IDM_DRIVEVIEW = 700,   // + DriveView
   IDM_REMOTE = 1000,     // + 4 * index of the remote + RemoteAction
 };
 
-enum RemoteAction : UINT { kRemoteShow, kRemoteDrives, kRemoteRemove };
+enum RemoteAction : UINT { kRemoteShow, kRemoteDrives, kRemoteNetwork, kRemoteRemove };
+
+// What the rows of the drives windows show; a click goes on to the next.
+enum DriveView { kViewFree, kViewActivity, kViewDetails };
+const int kDriveViews = 3;
+const wchar_t* const kDriveViewNames[] = {L"Free space", L"Activity", L"Disk details"};
 
 const int kIntervals[] = {500, 1000, 2000, 5000};
 const wchar_t* const kIntervalNames[] = {L"0.5 s", L"1 s", L"2 s", L"5 s"};
@@ -91,14 +106,18 @@ struct Settings {
   int rows = 6;
   int remoteRows = 3;     // rows of the CPU windows of other PCs
   int perCore = 0;        // show percentages with 100 % = one core
-  int descriptions = 0;   // rows show the exe's file description instead of its name
-  int notify = 0;         // tray notification on sustained load
+  int memoryRows = 0;     // rows show who uses the most memory instead of CPU
+  int notify = 0;         // tray notification on sustained load, or when memory runs out
   int alertPercent = 85;  // total load that counts as "high"
   int alertSeconds = 20;  // how long it must last
   int drives = 0;         // second window: drives and how full they are
-  int driveDetails = 0;   // its rows show disk model, temperature and wear
+  int driveView = kViewFree;
   int drivesX = kNoPosition;
   int drivesY = kNoPosition;
+  int network = 0;         // third window: the network interfaces and their traffic
+  int networkDetails = 0;  // its rows show the hardware and the speed of the link
+  int networkX = kNoPosition;  // none until the window is first shown
+  int networkY = kNoPosition;
 };
 
 struct Remote;
@@ -121,6 +140,7 @@ struct CpuPanel {
   ULONGLONG highSince = 0;  // tick when the load went over the threshold, 0 = not over
   bool alert = false;
   bool notified = false;
+  bool memoryNotified = false;
 
   bool pressed = false;  // left button went down on the window and has not moved far
   POINT pressPoint{};
@@ -136,7 +156,26 @@ struct DrivesPanel {
   HFONT font = nullptr;
 
   std::vector<DriveInfo> drives;
+  std::vector<DiskRate> rates;  // of those that have any
   DriveHealth healthSeen[26] = {};  // per letter, what a notification last reported
+
+  bool pressed = false;
+  POINT pressPoint{};
+};
+
+// A network window, of this PC or of another one.
+struct NetPanel {
+  HWND hwnd = nullptr;
+  Remote* remote = nullptr;
+  int* x = nullptr;
+  int* y = nullptr;
+  UINT dpi = 96;
+  HFONT font = nullptr;
+
+  POINT placedAt{kNoPosition, kNoPosition};  // the default place it was last given
+
+  bool haveInterfaces = false;
+  std::vector<NetRate> interfaces;
 
   bool pressed = false;
   POINT pressPoint{};
@@ -148,10 +187,13 @@ struct Remote {
   std::wstring name;     // from the ini; shown instead of the name the PC gives itself
   int show = 1;          // its CPU window
   int drives = 1;        // its drives window
+  int network = 0;       // its network window
   int x = kNoPosition;
   int y = kNoPosition;
   int drivesX = kNoPosition;
   int drivesY = kNoPosition;
+  int networkX = kNoPosition;
+  int networkY = kNoPosition;
 
   int watch = 0;  // id of the connection, 0: not watched
   bool connected = false;
@@ -159,6 +201,7 @@ struct Remote {
 
   CpuPanel cpu;
   DrivesPanel disks;
+  NetPanel net;
 };
 
 struct App {
@@ -171,8 +214,11 @@ struct App {
 
   Settings settings;
   Sampler sampler;
+  DiskActivity diskActivity;
+  NetActivity netActivity;
   CpuPanel cpu;
   DrivesPanel disks;
+  NetPanel net;
 
   std::vector<std::unique_ptr<Remote>> remotes;
   size_t savedRemotes = 0;  // sections in the ini
@@ -214,14 +260,18 @@ void loadSettings() {
   s.rows = std::clamp(readInt(L"Rows", s.rows), 1, 20);
   s.remoteRows = std::clamp(readInt(L"RemoteRows", s.remoteRows), 0, 20);
   s.perCore = readInt(L"PercentOfOneCore", s.perCore) != 0;
-  s.descriptions = readInt(L"ShowDescriptions", s.descriptions) != 0;
+  s.memoryRows = readInt(L"MemoryRows", s.memoryRows) != 0;
   s.notify = readInt(L"Notify", s.notify) != 0;
   s.alertPercent = std::clamp(readInt(L"AlertPercent", s.alertPercent), 1, 100);
   s.alertSeconds = std::clamp(readInt(L"AlertSeconds", s.alertSeconds), 1, 3600);
   s.drives = readInt(L"Drives", s.drives) != 0;
-  s.driveDetails = readInt(L"DriveDetails", s.driveDetails) != 0;
+  s.driveView = std::clamp(readInt(L"DriveView", s.driveView), 0, kDriveViews - 1);
   s.drivesX = readInt(L"DrivesX", s.drivesX);
   s.drivesY = readInt(L"DrivesY", s.drivesY);
+  s.network = readInt(L"Network", s.network) != 0;
+  s.networkDetails = readInt(L"NetworkDetails", s.networkDetails) != 0;
+  s.networkX = readInt(L"NetworkX", s.networkX);
+  s.networkY = readInt(L"NetworkY", s.networkY);
 
   for (size_t i = 0; i < kMaxRemotes; ++i) {
     const std::wstring section = remoteSection(i);
@@ -236,6 +286,9 @@ void loadSettings() {
     remote->y = readInt(L"Y", kNoPosition, section.c_str());
     remote->drivesX = readInt(L"DrivesX", kNoPosition, section.c_str());
     remote->drivesY = readInt(L"DrivesY", kNoPosition, section.c_str());
+    remote->network = readInt(L"Network", 0, section.c_str()) != 0;
+    remote->networkX = readInt(L"NetworkX", kNoPosition, section.c_str());
+    remote->networkY = readInt(L"NetworkY", kNoPosition, section.c_str());
     g.remotes.push_back(std::move(remote));
   }
   g.savedRemotes = g.remotes.size();
@@ -253,14 +306,18 @@ void saveSettings() {
   writeInt(L"Rows", s.rows);
   writeInt(L"RemoteRows", s.remoteRows);
   writeInt(L"PercentOfOneCore", s.perCore);
-  writeInt(L"ShowDescriptions", s.descriptions);
+  writeInt(L"MemoryRows", s.memoryRows);
   writeInt(L"Notify", s.notify);
   writeInt(L"AlertPercent", s.alertPercent);
   writeInt(L"AlertSeconds", s.alertSeconds);
   writeInt(L"Drives", s.drives);
-  writeInt(L"DriveDetails", s.driveDetails);
+  writeInt(L"DriveView", s.driveView);
   writeInt(L"DrivesX", s.drivesX);
   writeInt(L"DrivesY", s.drivesY);
+  writeInt(L"Network", s.network);
+  writeInt(L"NetworkDetails", s.networkDetails);
+  writeInt(L"NetworkX", s.networkX);
+  writeInt(L"NetworkY", s.networkY);
 
   for (size_t i = 0; i < g.remotes.size(); ++i) {
     const Remote& remote = *g.remotes[i];
@@ -273,6 +330,9 @@ void saveSettings() {
     writeInt(L"Y", remote.y, section.c_str());
     writeInt(L"DrivesX", remote.drivesX, section.c_str());
     writeInt(L"DrivesY", remote.drivesY, section.c_str());
+    writeInt(L"Network", remote.network, section.c_str());
+    writeInt(L"NetworkX", remote.networkX, section.c_str());
+    writeInt(L"NetworkY", remote.networkY, section.c_str());
   }
   for (size_t i = g.remotes.size(); i < g.savedRemotes; ++i)  // of remotes that were removed
     WritePrivateProfileStringW(remoteSection(i).c_str(), nullptr, nullptr, g.iniPath.c_str());
@@ -383,6 +443,11 @@ void createFonts(DrivesPanel& panel) {
   panel.font = makeFont(scale(panel.dpi, 13), FW_NORMAL);
 }
 
+void createFonts(NetPanel& panel) {
+  if (panel.font) DeleteObject(panel.font);
+  panel.font = makeFont(scale(panel.dpi, 13), FW_NORMAL);
+}
+
 void deleteFonts(CpuPanel& panel) {
   if (panel.fontBig) DeleteObject(panel.fontBig);
   if (panel.fontText) DeleteObject(panel.fontText);
@@ -394,17 +459,22 @@ void deleteFonts(DrivesPanel& panel) {
   panel.font = nullptr;
 }
 
+void deleteFonts(NetPanel& panel) {
+  if (panel.font) DeleteObject(panel.font);
+  panel.font = nullptr;
+}
+
 int panelRows(const CpuPanel& panel) {
   return panel.remote ? g.settings.remoteRows : g.settings.rows;
 }
 
+// Where the memory line is; the rows follow it.
 int rowsTop(const CpuPanel& panel) { return scale(panel.dpi, 10) + scale(panel.dpi, 42); }
 
 SIZE panelSize(const CpuPanel& panel) {
   const UINT dpi = panel.dpi;
   const int pad = scale(dpi, 10);
-  const int rows = panelRows(panel);
-  if (rows == 0) return SIZE{scale(dpi, 236), pad + scale(dpi, 34) + pad};  // number and graph only
+  const int rows = 1 + panelRows(panel);  // the first is the memory line
   return SIZE{scale(dpi, 236), pad + scale(dpi, 42) + rows * scale(dpi, 20) + pad - scale(dpi, 2)};
 }
 
@@ -421,6 +491,21 @@ int driveRows(const DrivesPanel& panel) {
 SIZE panelSize(const DrivesPanel& panel) {
   const UINT dpi = panel.dpi;
   const int rows = titleRows(panel) + driveRows(panel);
+  return SIZE{scale(dpi, 236), scale(dpi, 10) + rows * scale(dpi, 20) + scale(dpi, 10) - scale(dpi, 2)};
+}
+
+// Like the drives window: a title for another PC, then a row per interface, or
+// one that says why there is none.
+int titleRows(const NetPanel& panel) { return panel.remote ? 1 : 0; }
+
+int netRows(const NetPanel& panel) {
+  if (!panel.interfaces.empty()) return static_cast<int>(panel.interfaces.size());
+  return !panel.remote || panel.remote->connected ? 1 : 0;
+}
+
+SIZE panelSize(const NetPanel& panel) {
+  const UINT dpi = panel.dpi;
+  const int rows = titleRows(panel) + netRows(panel);
   return SIZE{scale(dpi, 236), scale(dpi, 10) + rows * scale(dpi, 20) + scale(dpi, 10) - scale(dpi, 2)};
 }
 
@@ -444,6 +529,46 @@ void formatBytes(wchar_t* out, size_t size, uint64_t bytes) {
     const double tb = mb / (1024.0 * 1024.0);
     swprintf(out, size, tb < 9.995 ? L"%.2f TB" : L"%.1f TB", tb);
   }
+}
+
+// Bytes per second, in the same units. Without "/s", for which a row has no room.
+void formatRate(wchar_t* out, size_t size, double rate) {
+  const double kb = rate / 1024.0;
+  if (rate < 1.0) {
+    swprintf(out, size, L"0");
+  } else if (kb < 1000.0) {
+    swprintf(out, size, L"%.0f KB", std::max(kb, 1.0));
+  } else {
+    const double mb = kb / 1024.0;
+    if (mb < 1000.0)
+      swprintf(out, size, mb < 9.95 ? L"%.1f MB" : L"%.0f MB", mb);
+    else
+      swprintf(out, size, L"%.1f GB", mb / 1024.0);
+  }
+}
+
+// The speed of a link, in the units it is sold in: 1 Gbps is 1000 Mbps.
+std::wstring linkSpeed(uint64_t bitsPerSecond) {
+  const double mbps = static_cast<double>(bitsPerSecond) / 1e6;
+  wchar_t text[32];
+  if (mbps < 1000.0)
+    swprintf(text, 32, L"%.0f Mbps", mbps);
+  else
+    swprintf(text, 32, L"%.4g Gbps", mbps / 1000.0);
+  return text;
+}
+
+// Hyper-V calls its interfaces "vEthernet (Name of the switch)": in a narrow
+// row only the name of the switch tells them apart.
+std::wstring interfaceLabel(const std::wstring& name) {
+  const std::wstring start = L"vEthernet (";
+  if (name.size() > start.size() + 1 && name.starts_with(start) && name.back() == L')')
+    return name.substr(start.size(), name.size() - start.size() - 1);
+  return name;
+}
+
+double percentOf(uint64_t part, uint64_t whole) {
+  return whole ? 100.0 * static_cast<double>(std::min(part, whole)) / static_cast<double>(whole) : 0.0;
 }
 
 COLORREF fullColour(double percent) {
@@ -488,9 +613,11 @@ template <class Action>
 void forEachWindow(Action action) {
   action(g.cpu.hwnd);
   action(g.disks.hwnd);
+  action(g.net.hwnd);
   for (const auto& remote : g.remotes) {
     action(remote->cpu.hwnd);
     action(remote->disks.hwnd);
+    action(remote->net.hwnd);
   }
 }
 
@@ -528,28 +655,134 @@ void paintHistory(HDC dc, const RECT& area, COLORREF accent, const std::deque<do
   SelectObject(dc, oldBrush);
 }
 
+// Draws a window into a bitmap first, which then goes to the screen in one piece.
+struct Canvas {
+  HDC target;
+  HDC dc;
+  int width;
+  int height;
+  HBITMAP bitmap;
+  HGDIOBJ oldBitmap;
+
+  Canvas(HWND hwnd, HDC screen) : target(screen), dc(CreateCompatibleDC(screen)) {
+    RECT client;
+    GetClientRect(hwnd, &client);
+    width = client.right;
+    height = client.bottom;
+    bitmap = CreateCompatibleBitmap(target, width, height);
+    oldBitmap = SelectObject(dc, bitmap);
+    SetBkMode(dc, TRANSPARENT);
+    fillRect(dc, client, kBackground);
+    SetDCBrushColor(dc, kFrame);
+    FrameRect(dc, &client, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+  }
+  ~Canvas() {
+    BitBlt(target, 0, 0, width, height, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, GetStockObject(SYSTEM_FONT));  // the panel keeps its fonts
+    SelectObject(dc, oldBitmap);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+  }
+  Canvas(const Canvas&) = delete;
+  Canvas& operator=(const Canvas&) = delete;
+};
+
+const UINT kRowText = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+
+// The part of `area` that `percent` of its width is.
+RECT barOf(const RECT& area, double percent) {
+  RECT bar = area;
+  bar.right = area.left + static_cast<int>((area.right - area.left) * std::clamp(percent, 0.0, 100.0) / 100.0 + 0.5);
+  return bar;
+}
+
+void fillBar(HDC dc, const RECT& area, double percent, COLORREF colour) {
+  const RECT bar = barOf(area, percent);
+  if (bar.right > bar.left) fillRect(dc, bar, blend(colour, kBackground, 0.38));
+}
+
+// Text at the right end of a row, on at most `widest` pixels. Returns where it starts.
+int drawValue(HDC dc, UINT dpi, const RECT& row, const std::wstring& text, COLORREF colour, int widest) {
+  SIZE extent{};
+  GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &extent);
+  const int right = row.right - scale(dpi, 5);
+  RECT value{right - std::min<int>(extent.cx, widest), row.top, right, row.bottom};
+  SetTextColor(dc, colour);
+  DrawTextW(dc, text.c_str(), -1, &value, DT_RIGHT | DT_END_ELLIPSIS | kRowText);
+  return value.left;
+}
+
+// Two rates at the right end of a row, in columns, so that they stay in place
+// while the numbers change. Returns where they start.
+int drawRates(HDC dc, UINT dpi, const RECT& row, const wchar_t* firstSign, double first,
+              const wchar_t* secondSign, double second) {
+  const int column = scale(dpi, 62);
+  RECT cell{row.right - scale(dpi, 5) - column, row.top, row.right - scale(dpi, 5), row.bottom};
+  auto draw = [&](const wchar_t* sign, double rate) {
+    wchar_t text[32];
+    formatRate(text, 32, rate);
+    SetTextColor(dc, rate >= 1.0 ? kText : kTextDim);
+    DrawTextW(dc, text, -1, &cell, DT_RIGHT | kRowText);
+    RECT mark = cell;
+    mark.left += scale(dpi, 7);
+    SetTextColor(dc, kTextDim);
+    DrawTextW(dc, sign, -1, &mark, DT_LEFT | kRowText);
+  };
+  draw(secondSign, second);
+  OffsetRect(&cell, -column, 0);
+  draw(firstSign, first);
+  return cell.left;
+}
+
+// The first row of a window of another PC: its name.
+void drawHeading(HDC dc, UINT dpi, const Remote& remote, const RECT& row) {
+  RECT rc = row;
+  rc.left += scale(dpi, 5);
+  SetTextColor(dc, remote.connected ? kText : kTextDim);
+  DrawTextW(dc, remoteHeading(remote).c_str(), -1, &rc, DT_LEFT | DT_END_ELLIPSIS | kRowText);
+}
+
+// The memory line: a bar for the RAM. The commit is named only when it comes
+// close to its limit.
+void paintMemory(HDC dc, UINT dpi, const RECT& row, const Memory& memory) {
+  fillRect(dc, row, kPanel);
+  RECT name{row.left + scale(dpi, 5), row.top, row.right, row.bottom};
+  if (memory.total == 0) {
+    SetTextColor(dc, kTextDim);
+    DrawTextW(dc, L"RAM", -1, &name, DT_LEFT | kRowText);
+    return;
+  }
+  const double level = percentOf(memory.used, memory.total);
+  fillBar(dc, row, level, fullColour(level));
+
+  const double gb = 1024.0 * 1024.0 * 1024.0;
+  wchar_t text[64];
+  swprintf(text, 64, L"%.1f / %.0f GB", static_cast<double>(memory.used) / gb,
+           static_cast<double>(memory.total) / gb);
+  name.right = drawValue(dc, dpi, row, text, kText, row.right - row.left);
+
+  const double commit = percentOf(memory.commitUsed, memory.commitLimit);
+  const bool scarce = commit >= kCommitWarn;
+  if (scarce)
+    swprintf(text, 64, L"RAM \u00B7 commit %.0f%%", commit);
+  else
+    wcscpy(text, L"RAM");
+  SetTextColor(dc, !scarce ? kText : (commit >= kCommitAlert ? kHot : kBusy));
+  DrawTextW(dc, text, -1, &name, DT_LEFT | kRowText);
+}
+
 void paint(const CpuPanel& panel, HDC target) {
-  RECT client;
-  GetClientRect(panel.hwnd, &client);
-  const int width = client.right;
-  const int height = client.bottom;
+  const Canvas canvas(panel.hwnd, target);
+  const HDC dc = canvas.dc;
+  const int width = canvas.width;
   const UINT dpi = panel.dpi;
-
-  HDC dc = CreateCompatibleDC(target);
-  HBITMAP bitmap = CreateCompatibleBitmap(target, width, height);
-  HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
-  SetBkMode(dc, TRANSPARENT);
-
-  fillRect(dc, client, kBackground);
-  SetDCBrushColor(dc, kFrame);
-  FrameRect(dc, &client, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
 
   const int pad = scale(dpi, 10);
   const COLORREF accent = panel.alert ? kHot : loadColour(panel.sample.total);
   wchar_t text[64];
 
   // Total load, large.
-  HGDIOBJ oldFont = SelectObject(dc, panel.fontBig);
+  SelectObject(dc, panel.fontBig);
   SetTextColor(dc, panel.haveSample ? accent : kTextDim);
   if (panel.haveSample)
     swprintf(text, 64, L"%.0f%%", panel.sample.total);
@@ -571,133 +804,155 @@ void paint(const CpuPanel& panel, HDC target) {
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
   }
 
-  // Busiest groups.
+  // Memory, then the groups that use the most CPU or memory.
   const int rowPitch = scale(dpi, 20);
   const int rowHeight = scale(dpi, 18);
   const int rows = panelRows(panel);
-  int y = pad + scale(dpi, 42);
+  int y = rowsTop(panel);
+  const Memory& memory = panel.sample.memory;
+  paintMemory(dc, dpi, RECT{pad, y, width - pad, y + rowHeight}, memory);
+  y += rowPitch;
+
+  const bool byMemory = g.settings.memoryRows != 0;
+  const std::vector<ProcGroup>& groups = byMemory ? memory.groups : panel.sample.groups;
   for (int i = 0; i < rows; ++i, y += rowPitch) {
-    if (!panel.haveSample || i >= static_cast<int>(panel.sample.groups.size())) continue;
-    const ProcGroup& group = panel.sample.groups[i];
+    if (!panel.haveSample || i >= static_cast<int>(groups.size())) continue;
+    const ProcGroup& group = groups[i];
     RECT row{pad, y, width - pad, y + rowHeight};
 
-    RECT bar = row;
-    bar.right = row.left + static_cast<int>((row.right - row.left) * group.percent / 100.0 + 0.5);
-    if (bar.right > bar.left) fillRect(dc, bar, blend(loadColour(group.percent), kBackground, 0.38));
-
-    formatPercent(text, 64, group.percent, panel.sample.cpuCount);
+    const double share = byMemory ? percentOf(group.bytes, memory.total) : group.percent;
+    fillBar(dc, row, share, loadColour(share));
+    if (byMemory)
+      formatBytes(text, 64, group.bytes);
+    else
+      formatPercent(text, 64, group.percent, panel.sample.cpuCount);
     RECT value{row.right - scale(dpi, 56), row.top, row.right - scale(dpi, 5), row.bottom};
     SetTextColor(dc, kText);
     DrawTextW(dc, text, -1, &value, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
-    const std::wstring label = groupLabel(group, g.settings.descriptions != 0, panel.remote != nullptr);
+    const std::wstring label = groupLabel(group, true, panel.remote != nullptr);
     RECT name{row.left + scale(dpi, 5), row.top, value.left - scale(dpi, 4), row.bottom};
     DrawTextW(dc, label.c_str(), -1, &name,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
   }
 
-  BitBlt(target, 0, 0, width, height, dc, 0, 0, SRCCOPY);
-  SelectObject(dc, oldFont);
-  SelectObject(dc, oldBitmap);
-  DeleteObject(bitmap);
-  DeleteDC(dc);
 }
 
 void paint(const DrivesPanel& panel, HDC target) {
-  RECT client;
-  GetClientRect(panel.hwnd, &client);
-  const int width = client.right;
-  const int height = client.bottom;
+  const Canvas canvas(panel.hwnd, target);
+  const HDC dc = canvas.dc;
   const UINT dpi = panel.dpi;
-
-  HDC dc = CreateCompatibleDC(target);
-  HBITMAP bitmap = CreateCompatibleBitmap(target, width, height);
-  HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
-  SetBkMode(dc, TRANSPARENT);
-
-  fillRect(dc, client, kBackground);
-  SetDCBrushColor(dc, kFrame);
-  FrameRect(dc, &client, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-
-  HGDIOBJ oldFont = SelectObject(dc, panel.font);
+  SelectObject(dc, panel.font);
   const int pad = scale(dpi, 10);
   const int rowPitch = scale(dpi, 20);
-  const int rowHeight = scale(dpi, 18);
-  const UINT format = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
-  int y = pad;
+  RECT row{pad, pad, canvas.width - pad, pad + scale(dpi, 18)};
 
-  if (panel.remote) {  // which PC these drives are of
-    const std::wstring heading = remoteHeading(*panel.remote);
-    RECT row{pad + scale(dpi, 5), y, width - pad, y + rowHeight};
-    SetTextColor(dc, panel.remote->connected ? kText : kTextDim);
-    DrawTextW(dc, heading.c_str(), -1, &row, DT_LEFT | DT_END_ELLIPSIS | format);
-    y += rowPitch;
+  if (panel.remote) {
+    drawHeading(dc, dpi, *panel.remote, row);
+    OffsetRect(&row, 0, rowPitch);
   }
-
   if (panel.drives.empty() && driveRows(panel) > 0) {
-    RECT row{pad, y, width - pad, y + rowHeight};
     SetTextColor(dc, kTextDim);
-    DrawTextW(dc, L"Reading drives\u2026", -1, &row, DT_LEFT | format);
+    DrawTextW(dc, L"Reading drives\u2026", -1, &row, DT_LEFT | kRowText);
   }
 
-  const bool details = g.settings.driveDetails != 0;
+  const int view = g.settings.driveView;
   for (const DriveInfo& drive : panel.drives) {
-    RECT row{pad, y, width - pad, y + rowHeight};
-    y += rowPitch;
+    const DiskRate* rate = nullptr;
+    for (const DiskRate& one : panel.rates)
+      if (one.letter == drive.letter) rate = &one;
+    const bool activity = view == kViewActivity && rate;
+    const bool details = view == kViewDetails;
 
     // Health: a strip at the left end of the row.
     RECT strip{row.left, row.top, row.left + scale(dpi, 3), row.bottom};
     fillRect(dc, strip, healthColour(drive.health));
 
-    // A bar on a track: how full the drive is, or with details how worn the disk.
+    // A bar on a track: how full the drive is, how busy, or how worn the disk.
     RECT track{strip.right + scale(dpi, 2), row.top, row.right, row.bottom};
     fillRect(dc, track, kPanel);
-    double level = -1;
-    if (details)
-      level = drive.lifeUsed;
-    else if (drive.available && drive.total > 0)
-      level = 100.0 * static_cast<double>(drive.total - std::min(drive.free, drive.total)) /
-              static_cast<double>(drive.total);
-    if (level >= 0) {
-      RECT bar = track;
-      bar.right = track.left + static_cast<int>((track.right - track.left) * level / 100.0 + 0.5);
-      if (bar.right > bar.left) fillRect(dc, bar, blend(fullColour(level), kBackground, 0.38));
+    if (activity) {
+      fillBar(dc, track, rate->busy, loadColour(rate->busy));
+    } else {
+      double level = 0;
+      if (details)
+        level = std::max(drive.lifeUsed, 0);
+      else if (drive.available)
+        level = drive.total ? 100.0 - percentOf(drive.free, drive.total) : 0.0;
+      fillBar(dc, track, level, fullColour(level));
+      if (rate) {  // how busy it is: a line along the lower edge
+        RECT line = barOf(track, rate->busy);
+        line.top = line.bottom - scale(dpi, 2);
+        if (line.right > line.left) fillRect(dc, line, loadColour(rate->busy));
+      }
     }
 
     const bool unwell = drive.health >= DriveHealth::Warning;
-    std::wstring text;
-    if (!drive.available) {
-      text = L"offline";
-    } else if (details) {
-      text = driveDetailText(drive);
+    int valueLeft;
+    if (activity) {
+      valueLeft = drawRates(dc, dpi, row, L"R", rate->read, L"W", rate->written);
     } else {
-      wchar_t amount[32];
-      formatBytes(amount, 32, drive.free);
-      text = std::wstring(amount) + L" free";
+      std::wstring text;
+      if (!drive.available) {
+        text = L"offline";
+      } else if (details) {
+        text = driveDetailText(drive);
+      } else {
+        wchar_t amount[32];
+        formatBytes(amount, 32, drive.free);
+        text = std::wstring(amount) + L" free";
+      }
+      const COLORREF colour =
+          !drive.available ? kTextDim : (details && unwell ? healthColour(drive.health) : kText);
+      // Leaves room for the name.
+      valueLeft = drawValue(dc, dpi, row, text, colour, (track.right - track.left) * 6 / 10);
     }
-    SIZE extent{};
-    GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &extent);
-    const int widest = (track.right - track.left) * 6 / 10;  // leave room for the name
-    RECT value{row.right - scale(dpi, 5) - std::min<int>(extent.cx, widest), row.top,
-               row.right - scale(dpi, 5), row.bottom};
-    SetTextColor(dc, !drive.available ? kTextDim
-                                      : (details && unwell ? healthColour(drive.health) : kText));
-    DrawTextW(dc, text.c_str(), -1, &value, DT_RIGHT | DT_END_ELLIPSIS | format);
 
     const std::wstring& what = details && !drive.device.empty() ? drive.device : drive.label;
     std::wstring label{drive.letter, L':'};
     if (!what.empty()) label += L"  " + what;
     SetTextColor(dc, unwell ? healthColour(drive.health)  // the name too: the strip is small
                             : (drive.available ? kText : kTextDim));
-    RECT name{track.left + scale(dpi, 5), row.top, value.left - scale(dpi, 6), row.bottom};
-    DrawTextW(dc, label.c_str(), -1, &name, DT_LEFT | DT_END_ELLIPSIS | format);
+    RECT name{track.left + scale(dpi, 5), row.top, valueLeft - scale(dpi, 6), row.bottom};
+    DrawTextW(dc, label.c_str(), -1, &name, DT_LEFT | DT_END_ELLIPSIS | kRowText);
+    OffsetRect(&row, 0, rowPitch);
+  }
+}
+
+void paint(const NetPanel& panel, HDC target) {
+  const Canvas canvas(panel.hwnd, target);
+  const HDC dc = canvas.dc;
+  const UINT dpi = panel.dpi;
+  SelectObject(dc, panel.font);
+  const int pad = scale(dpi, 10);
+  const int rowPitch = scale(dpi, 20);
+  RECT row{pad, pad, canvas.width - pad, pad + scale(dpi, 18)};
+
+  if (panel.remote) {
+    drawHeading(dc, dpi, *panel.remote, row);
+    OffsetRect(&row, 0, rowPitch);
+  }
+  if (panel.interfaces.empty() && netRows(panel) > 0) {
+    SetTextColor(dc, kTextDim);
+    DrawTextW(dc, panel.haveInterfaces ? L"No network connected" : L"Waiting for network data\u2026", -1,
+              &row, DT_LEFT | kRowText);
   }
 
-  BitBlt(target, 0, 0, width, height, dc, 0, 0, SRCCOPY);
-  SelectObject(dc, oldFont);
-  SelectObject(dc, oldBitmap);
-  DeleteObject(bitmap);
-  DeleteDC(dc);
+  for (const NetRate& one : panel.interfaces) {
+    // The bar is the busier direction: a link carries its speed in both at once.
+    fillRect(dc, row, kPanel);
+    const double load =
+        one.speed ? 800.0 * std::max(one.received, one.sent) / static_cast<double>(one.speed) : 0.0;
+    fillBar(dc, row, load, loadColour(load));
+
+    const bool details = g.settings.networkDetails != 0;
+    const int valueLeft = details ? drawValue(dc, dpi, row, linkSpeed(one.speed), kText, row.right - row.left)
+                                  : drawRates(dc, dpi, row, L"\u2193", one.received, L"\u2191", one.sent);
+    RECT name{row.left + scale(dpi, 5), row.top, valueLeft - scale(dpi, 4), row.bottom};
+    SetTextColor(dc, kText);
+    DrawTextW(dc, (details ? one.device : interfaceLabel(one.name)).c_str(), -1, &name, DT_LEFT | DT_END_ELLIPSIS | kRowText);
+    OffsetRect(&row, 0, rowPitch);
+  }
 }
 
 // ---------------------------------------------------------------- tray
@@ -822,6 +1077,18 @@ void showNotification(const CpuPanel& panel) {
   showBalloon(L"High CPU load", panel.remote, info);
 }
 
+void showMemoryNotification(const CpuPanel& panel) {
+  const Memory& memory = panel.sample.memory;
+  wchar_t text[64];
+  swprintf(text, 64, L"%.0f%% of the commit limit is used.", percentOf(memory.commitUsed, memory.commitLimit));
+  std::wstring info = text;
+  if (!memory.groups.empty()) {
+    formatBytes(text, 64, memory.groups[0].bytes);
+    info += L" Largest: " + groupLabel(memory.groups[0]) + L" (" + text + L").";
+  }
+  showBalloon(L"Memory is running out", panel.remote, info);
+}
+
 // ---------------------------------------------------------------- window state
 
 void applyWindowStyle(HWND hwnd) {
@@ -869,9 +1136,9 @@ void placeDefault(CpuPanel& panel) {
   *panel.y = g.settings.y;
 }
 
-// Below the CPU window of the same PC, or above it where there is no room below.
-void placeDefault(DrivesPanel& panel) {
-  const CpuPanel& owner = panel.remote ? panel.remote->cpu : g.cpu;
+// Below another window of the same PC, or above it where there is no room below.
+template <class Panel, class Owner>
+void placeBelow(Panel& panel, const Owner& owner) {
   const SIZE above = panelSize(owner);
   const SIZE size = panelSize(panel);
   const int gap = scale(owner.dpi, 8);
@@ -886,6 +1153,17 @@ void placeDefault(DrivesPanel& panel) {
     *panel.y = *owner.y - size.cy - gap;
 }
 
+void placeDefault(DrivesPanel& panel) { placeBelow(panel, panel.remote ? panel.remote->cpu : g.cpu); }
+
+void placeDefault(NetPanel& panel) {
+  const Remote* remote = panel.remote;
+  if (remote ? remote->drives : g.settings.drives)
+    placeBelow(panel, remote ? remote->disks : g.disks);
+  else
+    placeBelow(panel, remote ? remote->cpu : g.cpu);
+  panel.placedAt = POINT{*panel.x, *panel.y};
+}
+
 // Keeps the saved position if a monitor still shows it, else moves to the default.
 template <class Panel>
 void ensureOnScreen(Panel& panel) {
@@ -896,6 +1174,7 @@ void ensureOnScreen(Panel& panel) {
 
 template <class Panel>
 void layout(Panel& panel) {
+  if (*panel.x == kNoPosition) return;  // a network window that was never shown
   const SIZE size = panelSize(panel);
   SetWindowPos(panel.hwnd, nullptr, *panel.x, *panel.y, size.cx, size.cy,
                SWP_NOZORDER | SWP_NOACTIVATE);
@@ -926,15 +1205,35 @@ HWND createWindow(const wchar_t* className, const wchar_t* title, void* panel) {
   return hwnd;
 }
 
+// A network window gets its place when it is first shown: only then is it known
+// how high the drives window above it is.
+void placeOnFirstShow(NetPanel& panel, bool on) {
+  if (on && *panel.x == kNoPosition) setUp(panel);
+}
+
+// The drives window has other rows: a network window that still is where it was
+// put, below that window, moves along.
+void layoutDrives(DrivesPanel& panel) {
+  layout(panel);
+  NetPanel& net = panel.remote ? panel.remote->net : g.net;
+  if (*net.x == kNoPosition || *net.x != net.placedAt.x || *net.y != net.placedAt.y) return;
+  placeDefault(net);
+  layout(net);
+}
+
 // Shows or hides all windows as the settings say.
 void showWindows() {
   const Settings& s = g.settings;
   auto show = [](HWND hwnd, bool on) { ShowWindow(hwnd, on ? SW_SHOWNOACTIVATE : SW_HIDE); };
   show(g.cpu.hwnd, s.visible);
   show(g.disks.hwnd, s.visible && s.drives);
+  placeOnFirstShow(g.net, s.network);
+  show(g.net.hwnd, s.visible && s.network);
   for (const auto& remote : g.remotes) {
     show(remote->cpu.hwnd, s.visible && remote->show);
     show(remote->disks.hwnd, s.visible && remote->drives);
+    placeOnFirstShow(remote->net, remote->network);
+    show(remote->net.hwnd, s.visible && remote->network);
   }
   if (s.visible) applyWindowStyle();
 }
@@ -947,6 +1246,10 @@ void setVisible(bool visible) {
 void restartTimer() { SetTimer(g.hwnd, kTimerId, static_cast<UINT>(g.settings.intervalMs), nullptr); }
 
 // ---------------------------------------------------------------- sampling
+
+void repaint(HWND hwnd) {
+  if (g.settings.visible) InvalidateRect(hwnd, nullptr, FALSE);
+}
 
 // The panel has a new sample: history, early warning, repaint.
 void sampleArrived(CpuPanel& panel) {
@@ -964,15 +1267,38 @@ void sampleArrived(CpuPanel& panel) {
     panel.notified = false;
   }
 
+  const double commit = percentOf(panel.sample.memory.commitUsed, panel.sample.memory.commitLimit);
+  if (commit < kCommitWarn) panel.memoryNotified = false;
+  if (commit >= kCommitAlert && g.settings.notify && !panel.memoryNotified) {
+    panel.memoryNotified = true;
+    showMemoryNotification(panel);
+  }
+
   if (!panel.remote) updateTray(false);
   if (panel.alert && g.settings.notify && !panel.notified) {
     panel.notified = true;
     showNotification(panel);
   }
-  if (g.settings.visible) InvalidateRect(panel.hwnd, nullptr, FALSE);
+  repaint(panel.hwnd);
+}
+
+void networkArrived(NetPanel& panel, std::vector<NetRate>&& interfaces) {
+  const int rows = netRows(panel);
+  panel.interfaces = std::move(interfaces);
+  panel.haveInterfaces = true;
+  if (netRows(panel) != rows)
+    layout(panel);  // not each time: it would undo a drag that is going on
+  else
+    repaint(panel.hwnd);
 }
 
 void tick() {
+  if (g.settings.drives) {
+    g.disks.rates = g.diskActivity.sample(localLetters(g.disks.drives));
+    repaint(g.disks.hwnd);
+  }
+  if (g.settings.network) networkArrived(g.net, g.netActivity.sample());
+
   Sample fresh;
   if (!g.sampler.sample(fresh)) return;
   g.cpu.sample = std::move(fresh);
@@ -1011,17 +1337,28 @@ void onDrivesChanged() {
   if (!g.settings.drives) return;
   g.disks.drives = currentDrives();
   checkDriveHealth(g.disks);
-  layout(g.disks);  // the number of rows may have changed
+  layoutDrives(g.disks);  // the number of rows may have changed
 }
 
 void setDrives(bool on) {
   g.settings.drives = on;
   if (on) {
     g.settings.visible = 1;
+    g.diskActivity = DiskActivity();  // no rates over the time it was off
     startDriveMonitor(drivesChanged);
     onDrivesChanged();  // what it knew before it was paused
   } else {
     stopDriveMonitor();
+  }
+  showWindows();
+}
+
+void setNetwork(bool on) {
+  g.settings.network = on;
+  if (on) {
+    g.settings.visible = 1;
+    g.netActivity = NetActivity();  // no rates over the time it was off
+    networkArrived(g.net, g.netActivity.sample());
   }
   showWindows();
 }
@@ -1045,8 +1382,13 @@ void setOffline(Remote& remote) {
   cpu.highSince = 0;
   cpu.alert = false;
   cpu.notified = false;
+  cpu.memoryNotified = false;
   remote.disks.drives.clear();
+  remote.disks.rates.clear();
   layout(remote.disks);
+  remote.net.interfaces.clear();
+  remote.net.haveInterfaces = false;
+  layout(remote.net);
   InvalidateRect(cpu.hwnd, nullptr, FALSE);
 }
 
@@ -1064,6 +1406,7 @@ void onRemoteChanged(int id, RemoteEvent what) {
       if (data.connected) {
         remote.connected = true;
         layout(remote.disks);  // room for "Reading drives"
+        layout(remote.net);
         InvalidateRect(remote.cpu.hwnd, nullptr, FALSE);
       } else {
         setOffline(remote);
@@ -1078,7 +1421,16 @@ void onRemoteChanged(int id, RemoteEvent what) {
       if (!data.haveDrives || !remote.connected) break;
       remote.disks.drives = std::move(data.drives);
       checkDriveHealth(remote.disks);
-      layout(remote.disks);
+      layoutDrives(remote.disks);
+      break;
+    case RemoteEvent::Disks:
+      if (!remote.connected) break;
+      remote.disks.rates = std::move(data.disks);
+      repaint(remote.disks.hwnd);
+      break;
+    case RemoteEvent::Network:
+      if (!data.haveNetwork || !remote.connected) break;
+      networkArrived(remote.net, std::move(data.network));
       break;
   }
 }
@@ -1086,7 +1438,7 @@ void onRemoteChanged(int id, RemoteEvent what) {
 // A PC is watched as long as one of its windows is wanted, also while all
 // windows are hidden: the notifications still come.
 void syncRemote(Remote& remote) {
-  const bool wanted = remote.show || remote.drives;
+  const bool wanted = remote.show || remote.drives || remote.network;
   if (wanted && !remote.watch) {
     remote.watch = watchRemote(remote.address, remoteChanged);
   } else if (!wanted && remote.watch) {
@@ -1096,19 +1448,24 @@ void syncRemote(Remote& remote) {
   }
 }
 
-// Creates the two windows of a PC that is in the list, and starts watching it.
+// Creates the windows of a PC that is in the list, and starts watching it.
 bool openRemote(Remote& remote) {
-  remote.cpu.remote = remote.disks.remote = &remote;
+  remote.cpu.remote = remote.disks.remote = remote.net.remote = &remote;
   remote.cpu.x = &remote.x;
   remote.cpu.y = &remote.y;
   remote.disks.x = &remote.drivesX;
   remote.disks.y = &remote.drivesY;
+  remote.net.x = &remote.networkX;
+  remote.net.y = &remote.networkY;
   remote.cpu.hwnd = createWindow(kRemoteClassName, (L"CpuWidget " + remote.address).c_str(), &remote.cpu);
   remote.disks.hwnd =
       createWindow(kDrivesClassName, (L"CpuWidget drives " + remote.address).c_str(), &remote.disks);
-  if (!remote.cpu.hwnd || !remote.disks.hwnd) return false;
+  remote.net.hwnd =
+      createWindow(kNetClassName, (L"CpuWidget network " + remote.address).c_str(), &remote.net);
+  if (!remote.cpu.hwnd || !remote.disks.hwnd || !remote.net.hwnd) return false;
   setUp(remote.cpu);
   setUp(remote.disks);  // after the CPU window: its default place is below that
+  if (remote.network) setUp(remote.net);
   syncRemote(remote);
   return true;
 }
@@ -1118,8 +1475,10 @@ void closeRemote(Remote& remote) {
   remote.watch = 0;
   if (remote.cpu.hwnd) DestroyWindow(remote.cpu.hwnd);
   if (remote.disks.hwnd) DestroyWindow(remote.disks.hwnd);
+  if (remote.net.hwnd) DestroyWindow(remote.net.hwnd);
   deleteFonts(remote.cpu);
   deleteFonts(remote.disks);
+  deleteFonts(remote.net);
 }
 
 void addRemote(std::wstring address) {
@@ -1187,6 +1546,10 @@ void onRemoteCommand(size_t index, UINT action) {
       remote.drives = !remote.drives;
       if (remote.drives) g.settings.visible = 1;
       break;
+    case kRemoteNetwork:
+      remote.network = !remote.network;
+      if (remote.network) g.settings.visible = 1;
+      break;
     case kRemoteRemove:
       closeRemote(remote);
       g.remotes.erase(g.remotes.begin() + static_cast<ptrdiff_t>(index));
@@ -1200,10 +1563,21 @@ void onRemoteCommand(size_t index, UINT action) {
 
 // ---------------------------------------------------------------- menu
 
+// A hidden network window forgets its place: it gets one when it is shown again.
+void resetPlace(NetPanel& panel, bool shown) {
+  *panel.x = *panel.y = kNoPosition;
+  if (!shown) return;
+  placeDefault(panel);
+  layout(panel);
+}
+
 void onCommand(UINT id) {
   Settings& s = g.settings;
   if (id >= IDM_REMOTE && id < IDM_REMOTE + 4 * g.remotes.size()) {
     onRemoteCommand((id - IDM_REMOTE) / 4, (id - IDM_REMOTE) % 4);
+  } else if (id >= IDM_DRIVEVIEW && id < IDM_DRIVEVIEW + kDriveViews) {
+    s.driveView = static_cast<int>(id - IDM_DRIVEVIEW);
+    repaintAll();
   } else if (id >= IDM_REMOTEROWS && id <= IDM_REMOTEROWS + 20) {
     s.remoteRows = static_cast<int>(id - IDM_REMOTEROWS);
     for (const auto& remote : g.remotes) layout(remote->cpu);
@@ -1224,8 +1598,11 @@ void onCommand(UINT id) {
       case IDM_DRIVES:
         setDrives(!s.drives);
         break;
-      case IDM_DRIVEDETAILS:
-        s.driveDetails = !s.driveDetails;
+      case IDM_NETWORK:
+        setNetwork(!s.network);
+        break;
+      case IDM_NETWORKDETAILS:
+        s.networkDetails = !s.networkDetails;
         repaintAll();
         break;
       case IDM_TOPMOST:
@@ -1240,8 +1617,8 @@ void onCommand(UINT id) {
         s.perCore = !s.perCore;
         repaintAll();
         break;
-      case IDM_DESCRIPTIONS:
-        s.descriptions = !s.descriptions;
+      case IDM_MEMORYROWS:
+        s.memoryRows = !s.memoryRows;
         repaintAll();
         break;
       case IDM_NOTIFY:
@@ -1258,11 +1635,13 @@ void onCommand(UINT id) {
         layout(g.cpu);
         placeDefault(g.disks);
         layout(g.disks);
+        resetPlace(g.net, s.network);
         for (const auto& remote : g.remotes) {
           placeDefault(remote->cpu);
           layout(remote->cpu);
           placeDefault(remote->disks);
           layout(remote->disks);
+          resetPlace(remote->net, remote->network);
         }
         if (!s.visible) setVisible(true);
         break;
@@ -1301,6 +1680,10 @@ void showMenu() {
     AppendMenuW(rows, checked(s.rows == value), IDM_ROWS + value, label);
   }
 
+  HMENU driveView = CreatePopupMenu();
+  for (int i = 0; i < kDriveViews; ++i)
+    AppendMenuW(driveView, checked(s.driveView == i), IDM_DRIVEVIEW + static_cast<UINT>(i), kDriveViewNames[i]);
+
   // Other PCs: a submenu each, then what is common to them.
   HMENU remotes = CreatePopupMenu();
   for (size_t i = 0; i < g.remotes.size(); ++i) {
@@ -1309,6 +1692,7 @@ void showMenu() {
     HMENU one = CreatePopupMenu();
     AppendMenuW(one, checked(remote.show), base + kRemoteShow, L"Show CPU");
     AppendMenuW(one, checked(remote.drives), base + kRemoteDrives, L"Show drives");
+    AppendMenuW(one, checked(remote.network), base + kRemoteNetwork, L"Show network");
     AppendMenuW(one, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(one, MF_STRING, base + kRemoteRemove, L"Remove");
     std::wstring label = remoteTitle(remote);
@@ -1335,7 +1719,9 @@ void showMenu() {
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, checked(s.visible), IDM_SHOW, L"Show widget");
   AppendMenuW(menu, checked(s.drives), IDM_DRIVES, L"Show drives");
-  AppendMenuW(menu, checked(s.driveDetails), IDM_DRIVEDETAILS, L"Show disk details");
+  AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(driveView), L"Drives show");
+  AppendMenuW(menu, checked(s.network), IDM_NETWORK, L"Show network");
+  AppendMenuW(menu, checked(s.networkDetails), IDM_NETWORKDETAILS, L"Show network details");
   AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(remotes), L"Remotes");
   AppendMenuW(menu, checked(s.topmost), IDM_TOPMOST, L"Always on top");
   AppendMenuW(menu, checked(s.clickThrough), IDM_CLICKTHROUGH, L"Click-through");
@@ -1343,9 +1729,9 @@ void showMenu() {
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(interval), L"Refresh every");
   AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(rows), L"Rows");
-  AppendMenuW(menu, checked(s.descriptions), IDM_DESCRIPTIONS, L"Show descriptions");
+  AppendMenuW(menu, checked(s.memoryRows), IDM_MEMORYROWS, L"Rows by memory use");
   AppendMenuW(menu, checked(s.perCore), IDM_PERCORE, L"Percent of one core");
-  AppendMenuW(menu, checked(s.notify), IDM_NOTIFY, L"Notify on sustained high load");
+  AppendMenuW(menu, checked(s.notify), IDM_NOTIFY, L"Notify on high load or low memory");
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, checked(autostartEnabled()), IDM_AUTOSTART, L"Start with Windows");
   AppendMenuW(menu, MF_STRING, IDM_TASKMGR, L"Open Task Manager");
@@ -1407,76 +1793,45 @@ void dpiChanged(Panel& panel, WPARAM wParam, LPARAM lParam) {
   layout(panel);
 }
 
-// A drives window: drag to move, click on a row for the disk details, double
-// click on a row to open the drive (of this PC).
-LRESULT CALLBACK drivesProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
-  DrivesPanel* const panel = reinterpret_cast<DrivesPanel*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-  if (!panel) return DefWindowProcW(hwnd, message, wParam, lParam);
+// What a click in each kind of window does.
 
-  switch (message) {
-    case WM_PAINT: {
-      PAINTSTRUCT ps;
-      HDC dc = BeginPaint(hwnd, &ps);
-      paint(*panel, dc);
-      EndPaint(hwnd, &ps);
-      return 0;
-    }
-
-    case WM_ERASEBKGND:
-      return 1;
-
-    case WM_LBUTTONDOWN:
-      press(*panel, hwnd, lParam);
-      return 0;
-
-    case WM_MOUSEMOVE:
-      drag(*panel, hwnd, lParam);
-      return 0;
-
-    case WM_LBUTTONUP:
-      if (panel->pressed) {
-        panel->pressed = false;
-        ReleaseCapture();
-        if (driveAt(*panel, GET_Y_LPARAM(lParam))) onCommand(IDM_DRIVEDETAILS);
-      }
-      return 0;
-
-    case WM_CAPTURECHANGED:
-      panel->pressed = false;
-      return 0;
-
-    case WM_LBUTTONDBLCLK:
-      if (panel->remote) {
-        press(*panel, hwnd, lParam);  // nothing to open: it is just a second click
-      } else if (const DriveInfo* drive = driveAt(*panel, GET_Y_LPARAM(lParam))) {
-        onCommand(IDM_DRIVEDETAILS);  // undo what the first of the two clicks switched
-        const wchar_t root[] = {drive->letter, L':', L'\\', 0};
-        ShellExecuteW(nullptr, L"open", root, nullptr, nullptr, SW_SHOWNORMAL);
-      }
-      return 0;
-
-    case WM_RBUTTONUP:
-      showMenu();
-      return 0;
-
-    case WM_EXITSIZEMOVE:
-      moved(*panel, hwnd);
-      return 0;
-
-    case WM_DPICHANGED:
-      dpiChanged(*panel, wParam, lParam);
-      return 0;
-
-    case WM_CLOSE:
-      return 0;  // it goes with the main window
-  }
-  return DefWindowProcW(hwnd, message, wParam, lParam);
+void clicked(const CpuPanel& panel, int y) {
+  if (y >= rowsTop(panel)) onCommand(IDM_MEMORYROWS);
 }
 
-// A CPU window, of this PC or another: drag to move, click on the rows to
-// switch between names and descriptions.
-LRESULT CALLBACK cpuProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
-  CpuPanel* const panel = reinterpret_cast<CpuPanel*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+void clicked(const DrivesPanel& panel, int y) {
+  if (driveAt(panel, y)) onCommand(IDM_DRIVEVIEW + static_cast<UINT>((g.settings.driveView + 1) % kDriveViews));
+}
+
+void clicked(const NetPanel& panel, int) {
+  if (!panel.interfaces.empty()) onCommand(IDM_NETWORKDETAILS);
+}
+
+// The second press of a double click. Returns false where that is nothing
+// special, but just the start of a second click.
+
+bool doubleClicked(const CpuPanel& panel, int y) {
+  if (y >= rowsTop(panel)) return false;
+  if (!panel.remote) onCommand(IDM_TASKMGR);
+  return true;
+}
+
+bool doubleClicked(const DrivesPanel& panel, int y) {
+  const DriveInfo* drive = panel.remote ? nullptr : driveAt(panel, y);
+  if (!drive) return false;
+  const wchar_t root[] = {drive->letter, L':', L'\\', 0};
+  // Undo what the first of the two clicks switched.
+  onCommand(IDM_DRIVEVIEW + static_cast<UINT>((g.settings.driveView + kDriveViews - 1) % kDriveViews));
+  ShellExecuteW(nullptr, L"open", root, nullptr, nullptr, SW_SHOWNORMAL);
+  return true;
+}
+
+bool doubleClicked(const NetPanel&, int) { return false; }
+
+// All windows: drag to move, click to switch what the rows show.
+template <class Panel>
+LRESULT CALLBACK panelProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+  Panel* const panel = reinterpret_cast<Panel*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
   if (!panel) return DefWindowProcW(hwnd, message, wParam, lParam);
 
   switch (message) {
@@ -1503,7 +1858,7 @@ LRESULT CALLBACK cpuProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
       if (panel->pressed) {
         panel->pressed = false;
         ReleaseCapture();
-        if (GET_Y_LPARAM(lParam) >= rowsTop(*panel)) onCommand(IDM_DESCRIPTIONS);
+        clicked(*panel, GET_Y_LPARAM(lParam));
       }
       return 0;
 
@@ -1512,10 +1867,7 @@ LRESULT CALLBACK cpuProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
       return 0;
 
     case WM_LBUTTONDBLCLK:
-      if (GET_Y_LPARAM(lParam) >= rowsTop(*panel))
-        press(*panel, hwnd, lParam);  // on the rows it is just a second click
-      else if (!panel->remote)
-        onCommand(IDM_TASKMGR);  // double click on the header
+      if (!doubleClicked(*panel, GET_Y_LPARAM(lParam))) press(*panel, hwnd, lParam);
       return 0;
 
     case WM_RBUTTONUP:
@@ -1531,7 +1883,7 @@ LRESULT CALLBACK cpuProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) 
       return 0;
 
     case WM_CLOSE:
-      if (panel->remote) return 0;  // it goes with the main window
+      if (hwnd != g.hwnd) return 0;  // it goes with the main window
       break;
   }
   return DefWindowProcW(hwnd, message, wParam, lParam);
@@ -1554,11 +1906,15 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       layout(g.cpu);
       ensureOnScreen(g.disks);
       layout(g.disks);
+      if (g.settings.network) ensureOnScreen(g.net);
+      layout(g.net);
       for (const auto& remote : g.remotes) {
         ensureOnScreen(remote->cpu);
         layout(remote->cpu);
         ensureOnScreen(remote->disks);
         layout(remote->disks);
+        if (remote->network) ensureOnScreen(remote->net);
+        layout(remote->net);
       }
       return 0;
 
@@ -1596,11 +1952,12 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
       saveSettings();
       for (const auto& remote : g.remotes) closeRemote(*remote);
       DestroyWindow(g.disks.hwnd);
+      DestroyWindow(g.net.hwnd);
       removeTray();
       PostQuitMessage(0);
       return 0;
   }
-  return cpuProc(hwnd, message, wParam, lParam);
+  return panelProc<CpuPanel>(hwnd, message, wParam, lParam);
 }
 
 }  // namespace
@@ -1628,25 +1985,32 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
   wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(IDI_APP));
   wc.lpszClassName = kClassName;
   if (!RegisterClassExW(&wc)) return 1;
-  wc.lpfnWndProc = cpuProc;
+  wc.lpfnWndProc = panelProc<CpuPanel>;
   wc.lpszClassName = kRemoteClassName;
   if (!RegisterClassExW(&wc)) return 1;
-  wc.lpfnWndProc = drivesProc;
+  wc.lpfnWndProc = panelProc<DrivesPanel>;
   wc.lpszClassName = kDrivesClassName;
+  if (!RegisterClassExW(&wc)) return 1;
+  wc.lpfnWndProc = panelProc<NetPanel>;
+  wc.lpszClassName = kNetClassName;
   if (!RegisterClassExW(&wc)) return 1;
 
   g.cpu.x = &g.settings.x;
   g.cpu.y = &g.settings.y;
   g.disks.x = &g.settings.drivesX;
   g.disks.y = &g.settings.drivesY;
+  g.net.x = &g.settings.networkX;
+  g.net.y = &g.settings.networkY;
 
   g.taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
   g.hwnd = g.cpu.hwnd = createWindow(kClassName, kAppName, &g.cpu);
   g.disks.hwnd = createWindow(kDrivesClassName, L"CpuWidget drives", &g.disks);
-  if (!g.hwnd || !g.disks.hwnd) return 1;
+  g.net.hwnd = createWindow(kNetClassName, L"CpuWidget network", &g.net);
+  if (!g.hwnd || !g.disks.hwnd || !g.net.hwnd) return 1;
 
   setUp(g.cpu);
   setUp(g.disks);  // after the widget: its default place is below that
+  if (g.settings.network) setUp(g.net);
   for (size_t i = 0; i < g.remotes.size();) {
     if (openRemote(*g.remotes[i])) {
       ++i;
@@ -1672,6 +2036,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
   deleteFonts(g.cpu);
   deleteFonts(g.disks);
+  deleteFonts(g.net);
   if (mutex) CloseHandle(mutex);
   return 0;
 }

@@ -1,4 +1,4 @@
-// Remote — the CPU load and the drives of other PCs, as their CpuWidgetAgent sends
+// Remote — the CPU load, the drives and the network activity of other PCs, as their CpuWidgetAgent sends
 // them. One thread per PC connects, reads, and connects again when the line
 // drops, so a PC that does not answer holds nothing up. No UI.
 #pragma once
@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "Activity.h"
 #include "Drives.h"
 #include "Sampler.h"
 
@@ -16,9 +17,12 @@ struct RemoteData {
   Sample sample;  // the latest
   bool haveDrives = false;
   std::vector<DriveInfo> drives;
+  std::vector<DiskRate> disks;  // empty until the first one has come
+  bool haveNetwork = false;
+  std::vector<NetRate> network;
 };
 
-enum class RemoteEvent { Connection, Sample, Drives };  // what is new
+enum class RemoteEvent { Connection, Sample, Drives, Disks, Network };  // what is new
 
 // Starts watching the PC at `address`: a name or an IP address, with ":port" if
 // the agent does not use its usual one. `changed` is called on the watching

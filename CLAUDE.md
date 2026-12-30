@@ -1,6 +1,7 @@
 # CpuWidget
 
-Tray icon + desktop widget for CPU load and the busiest processes, grouped by name.
+Tray icon + desktop widget for CPU load, memory and the busiest processes, grouped by
+name, with windows for the drives and the network interfaces.
 `CpuWidgetAgent` is a second exe, a Windows service that sends the same figures of
 another PC to the widget. Plain Win32 and GDI, C++20, MinGW-w64 UCRT64 gcc, statically linked. See `ReadMe.md`
 for behaviour and limits, `PLAN.md` for scope and later ideas.
@@ -13,7 +14,7 @@ for behaviour and limits, `PLAN.md` for scope and later ideas.
 
 ## Rules
 - Keep each a small exe on its own: no third-party libraries, no extra DLLs.
-- `Sampler`, `Drives`, `Wire`, `Remote` and `Share` have no UI code; `main.cpp` does no
+- `Sampler`, `Activity`, `Drives`, `Wire`, `Remote` and `Share` have no UI code; `main.cpp` does no
   measuring and no networking.
 - The agent only sends: it never reads what a client sends. `Wire.cpp` keeps every
   value it reads from the network within its range.

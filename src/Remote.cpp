@@ -120,7 +120,12 @@ bool handleLine(Watch& w, std::string& line, bool& greeted) {
       w.data.host = std::move(read.host);
       what = RemoteEvent::Connection;
       break;
+    case WireLine::Memory:  // the sample it belongs to follows
+      w.data.sample.memory = std::move(read.memory);
+      LeaveCriticalSection(&w.lock);
+      return true;
     case WireLine::Sample:
+      read.sample.memory = std::move(w.data.sample.memory);
       w.data.sample = std::move(read.sample);
       w.data.haveSample = true;
       what = RemoteEvent::Sample;
@@ -129,6 +134,15 @@ bool handleLine(Watch& w, std::string& line, bool& greeted) {
       w.data.drives = std::move(read.drives);
       w.data.haveDrives = true;
       what = RemoteEvent::Drives;
+      break;
+    case WireLine::Disks:
+      w.data.disks = std::move(read.disks);
+      what = RemoteEvent::Disks;
+      break;
+    case WireLine::Network:
+      w.data.network = std::move(read.network);
+      w.data.haveNetwork = true;
+      what = RemoteEvent::Network;
       break;
     default:  // a kind of line a later agent sends
       LeaveCriticalSection(&w.lock);

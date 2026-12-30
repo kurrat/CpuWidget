@@ -21,7 +21,7 @@ void stopSharing();
 // How many widgets are connected now.
 int sharingClients();
 
-// Sends a line to all clients. One that does not take it is dropped.
+// Sends one or more whole lines to all clients. One that does not take it is dropped.
 void shareLine(const std::string& line);
 
 // The same, and the line is kept: a client that connects later gets it at once.

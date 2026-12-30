@@ -504,3 +504,10 @@ std::vector<DriveInfo> currentDrives() {
   LeaveCriticalSection(&s.lock);
   return copy;
 }
+
+std::wstring localLetters(const std::vector<DriveInfo>& drives) {
+  std::wstring letters;
+  for (const DriveInfo& drive : drives)
+    if (!drive.network) letters += drive.letter;
+  return letters;
+}

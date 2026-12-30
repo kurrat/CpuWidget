@@ -39,12 +39,17 @@ bool endsWithExe(const std::wstring& s) {
          towlower(tail[3]) == L'e';
 }
 
+const size_t kMaxGroups = 32;
+
 struct Accum {
   std::wstring name;
   int count = 0;
   int64_t cpu = 0;
   uint32_t pid = 0;
   int64_t pidCpu = -1;
+  uint64_t memory = 0;
+  uint32_t memoryPid = 0;
+  uint64_t memoryPidBytes = 0;
 };
 
 }  // namespace
@@ -114,6 +119,12 @@ bool Sampler::sample(Sample& out) {
         a.pidCpu = delta;
         a.pid = pid;
       }
+      const uint64_t bytes = static_cast<uint64_t>(std::max<int64_t>(pi->WorkingSetPrivateSize.QuadPart, 0));
+      a.memory += bytes;
+      if (bytes >= a.memoryPidBytes) {
+        a.memoryPidBytes = bytes;
+        a.memoryPid = pid;
+      }
     }
     if (pi->NextEntryOffset == 0) break;
     p += pi->NextEntryOffset;
@@ -134,7 +145,24 @@ bool Sampler::sample(Sample& out) {
                              static_cast<double>(allDelta),
                          0.0, 100.0);
   out.groups.clear();
+  out.memory = Memory{};
+  MEMORYSTATUSEX ram{};
+  ram.dwLength = sizeof(ram);
+  if (GlobalMemoryStatusEx(&ram)) {
+    out.memory.total = ram.ullTotalPhys;
+    out.memory.used = ram.ullTotalPhys - std::min(ram.ullAvailPhys, ram.ullTotalPhys);
+    out.memory.commitLimit = ram.ullTotalPageFile;
+    out.memory.commitUsed = ram.ullTotalPageFile - std::min(ram.ullAvailPageFile, ram.ullTotalPageFile);
+  }
   for (auto& [key, a] : byName) {
+    if (a.memory > 0) {
+      ProcGroup g;
+      g.name = a.name;
+      g.count = a.count;
+      g.pid = a.memoryPid;
+      g.bytes = a.memory;
+      out.memory.groups.push_back(std::move(g));
+    }
     if (a.cpu <= 0) continue;
     ProcGroup g;
     g.name = std::move(a.name);
@@ -147,6 +175,12 @@ bool Sampler::sample(Sample& out) {
     if (a.percent != b.percent) return a.percent > b.percent;
     return a.name < b.name;
   });
-  if (out.groups.size() > 32) out.groups.resize(32);
+  if (out.groups.size() > kMaxGroups) out.groups.resize(kMaxGroups);
+  std::vector<ProcGroup>& largest = out.memory.groups;
+  std::sort(largest.begin(), largest.end(), [](const ProcGroup& a, const ProcGroup& b) {
+    if (a.bytes != b.bytes) return a.bytes > b.bytes;
+    return a.name < b.name;
+  });
+  if (largest.size() > kMaxGroups) largest.resize(kMaxGroups);
   return true;
 }

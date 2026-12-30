@@ -12,6 +12,8 @@ namespace {
 const size_t kMaxText = 260;   // characters of a name, on both ends
 const size_t kMaxGroups = 64;
 const size_t kMaxDrives = 26;
+const size_t kMaxInterfaces = 32;
+const double kMaxRate = 1e15;  // bytes per second
 
 // ---------------------------------------------------------------- writing
 
@@ -33,6 +35,10 @@ void addNumber(std::string& line, long long value) {
   char text[32];
   snprintf(text, sizeof(text), "\t%lld", value);
   line += text;
+}
+
+void addSize(std::string& line, uint64_t bytes) {
+  addNumber(line, static_cast<long long>(std::min<uint64_t>(bytes, INT64_MAX)));
 }
 
 void addReal(std::string& line, double value) {
@@ -97,6 +103,14 @@ struct Fields {
     return value;
   }
 
+  // The letter of a drive; '?' if it is none.
+  wchar_t letter() {
+    const std::wstring field = text();
+    if (field.size() == 1 && field[0] >= L'A' && field[0] <= L'Z') return field[0];
+    ok = false;
+    return L'?';
+  }
+
   double real(double lowest, double highest) {
     const std::string field(take().substr(0, 30));
     char* end = nullptr;
@@ -135,6 +149,24 @@ std::string wireSample(const Sample& sample) {
   return line;
 }
 
+std::string wireMemory(const Memory& memory) {
+  std::string line = "M";
+  addSize(line, memory.used);
+  addSize(line, memory.total);
+  addSize(line, memory.commitUsed);
+  addSize(line, memory.commitLimit);
+  const size_t count = std::min(memory.groups.size(), kMaxGroups);
+  for (size_t i = 0; i < count; ++i) {
+    const ProcGroup& group = memory.groups[i];
+    addText(line, group.name);
+    addText(line, group.description);
+    addNumber(line, group.count);
+    addSize(line, group.bytes);
+  }
+  line += '\n';
+  return line;
+}
+
 std::string wireDrives(const std::vector<DriveInfo>& drives) {
   std::string line = "D";
   const size_t count = std::min(drives.size(), kMaxDrives);
@@ -145,12 +177,39 @@ std::string wireDrives(const std::vector<DriveInfo>& drives) {
     addNumber(line, drive.available);
     addText(line, drive.label);
     addText(line, drive.device);
-    addNumber(line, static_cast<long long>(std::min<uint64_t>(drive.total, INT64_MAX)));
-    addNumber(line, static_cast<long long>(std::min<uint64_t>(drive.free, INT64_MAX)));
+    addSize(line, drive.total);
+    addSize(line, drive.free);
     addNumber(line, static_cast<int>(drive.health));
     addText(line, drive.problem);
     addNumber(line, drive.temperature);
     addNumber(line, drive.lifeUsed);
+  }
+  line += '\n';
+  return line;
+}
+
+std::string wireDisks(const std::vector<DiskRate>& disks) {
+  std::string line = "A";
+  const size_t count = std::min(disks.size(), kMaxDrives);
+  for (size_t i = 0; i < count; ++i) {
+    addText(line, std::wstring(1, disks[i].letter));
+    addReal(line, disks[i].read);
+    addReal(line, disks[i].written);
+    addReal(line, disks[i].busy);
+  }
+  line += '\n';
+  return line;
+}
+
+std::string wireNetwork(const std::vector<NetRate>& network) {
+  std::string line = "N";
+  const size_t count = std::min(network.size(), kMaxInterfaces);
+  for (size_t i = 0; i < count; ++i) {
+    addText(line, network[i].name);
+    addText(line, network[i].device);
+    addSize(line, network[i].speed);
+    addReal(line, network[i].received);
+    addReal(line, network[i].sent);
   }
   line += '\n';
   return line;
@@ -185,13 +244,63 @@ WireLine wireRead(const std::string& line, WireData& into) {
     return WireLine::Sample;
   }
 
+  if (kind == "M") {
+    Memory memory;
+    memory.used = fields.size();
+    memory.total = fields.size();
+    memory.used = std::min(memory.used, memory.total);
+    memory.commitUsed = fields.size();
+    memory.commitLimit = fields.size();
+    memory.commitUsed = std::min(memory.commitUsed, memory.commitLimit);
+    while (fields.ok && fields.left() >= 4 && memory.groups.size() < kMaxGroups) {
+      ProcGroup group;
+      group.name = fields.text();
+      group.description = fields.text();
+      group.count = static_cast<int>(fields.integer(0, 1000000));
+      group.bytes = std::min(fields.size(), memory.total);
+      memory.groups.push_back(std::move(group));
+    }
+    if (!fields.ok) return WireLine::Unknown;
+    into.memory = std::move(memory);
+    return WireLine::Memory;
+  }
+
+  if (kind == "A") {
+    std::vector<DiskRate> disks;
+    while (fields.ok && fields.left() >= 4 && disks.size() < kMaxDrives) {
+      DiskRate disk;
+      disk.letter = fields.letter();
+      disk.read = fields.real(0, kMaxRate);
+      disk.written = fields.real(0, kMaxRate);
+      disk.busy = fields.real(0, 100);
+      disks.push_back(disk);
+    }
+    if (!fields.ok) return WireLine::Unknown;
+    into.disks = std::move(disks);
+    return WireLine::Disks;
+  }
+
+  if (kind == "N") {
+    std::vector<NetRate> network;
+    while (fields.ok && fields.left() >= 5 && network.size() < kMaxInterfaces) {
+      NetRate one;
+      one.name = fields.text();
+      one.device = fields.text();
+      one.speed = fields.size();
+      one.received = fields.real(0, kMaxRate);
+      one.sent = fields.real(0, kMaxRate);
+      network.push_back(std::move(one));
+    }
+    if (!fields.ok) return WireLine::Unknown;
+    into.network = std::move(network);
+    return WireLine::Network;
+  }
+
   if (kind == "D") {
     std::vector<DriveInfo> drives;
     while (fields.ok && fields.left() >= 11 && drives.size() < kMaxDrives) {
       DriveInfo drive;
-      const std::wstring letter = fields.text();
-      if (letter.size() != 1 || letter[0] < L'A' || letter[0] > L'Z') fields.ok = false;
-      drive.letter = letter.empty() ? L'?' : letter[0];
+      drive.letter = fields.letter();
       drive.network = fields.integer(0, 1) != 0;
       drive.available = fields.integer(0, 1) != 0;
       drive.label = fields.text();
