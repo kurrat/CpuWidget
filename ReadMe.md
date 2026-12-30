@@ -28,7 +28,7 @@ Start `CpuWidget.exe`. A widget appears in the top right corner and an icon in t
 | Widget | Double click on the header | Open Task Manager |
 | Drives window | Drag | Move it; the position is remembered |
 | Drives window | Right click | Menu |
-| Drives window | Click on a row | Go on from free space to activity to disk details |
+| Drives window | Click on a row | Show or hide the second lines with the activity |
 | Drives window | Double click on a row | Open the drive in Explorer |
 | Network window | Drag | Move it; the position is remembered |
 | Network window | Right click | Menu |
@@ -51,7 +51,8 @@ line: amber from 75 %, red from 90 %.
 - The first line shows the version.
 - **Show widget**, **Always on top**, **Opacity**. They apply to all windows.
 - **Show drives**: the drives window (see below). Off by default.
-- **Drives show**: free space, activity or disk details. The same as clicks on a row.
+- **Show drive activity**: a second line per drive in the drives windows (see below).
+  The same as a click on a row. On by default.
 - **Show network**: the network window (see below). Off by default.
 - **Show network details**: its rows show the hardware and the speed of the link
   instead of the traffic. The same as a click in it.
@@ -92,7 +93,7 @@ A new window appears below the widget; it is as wide and moves on its own.
   green healthy, amber warning, red unhealthy, grey unknown. Network drives and
   RAM disks have none.
 - When a disk turns to warning or unhealthy, the name of its drives takes that
-  colour and a tray notification names the drive, the reason and the disk. This
+  colour and shows the reason instead of the label, and a tray notification names the drive, the reason and the disk. This
   also happens while the windows are hidden, as long as **Show drives** is on.
 - A network drive whose server does not answer is listed as `offline`.
 
@@ -106,13 +107,9 @@ Health is the worse of two sources:
   | NVMe | spare low, too hot, backup failed, any media error, 90 % or more worn | reliability degraded, read-only |
   | SATA | any reallocated, pending or uncorrectable sector | failure predicted by the disk |
 
-With **Activity** a row shows what is read (R) and written (W) per second, and the
-bar how busy the drive is. Network drives and most RAM disks have no such figures;
-they go on showing their free space.
-
-With **Disk details** a row shows the model of the disk (for a network
-drive the share), its temperature and how worn an SSD is, and the bar shows the
-wear. In place of these stands the reason, if the disk is not healthy.
+With **Show drive activity** a drive has a second line: what is read (R) and written
+(W) per second, and the temperature of the disk. Network drives and most RAM disks
+have no such figures and stay at one line.
 
 Local drives are read every 15 seconds, network drives every 2 minutes, the
 disks' values every 5 minutes, the status of Windows every 30 minutes, and all of
@@ -255,9 +252,8 @@ exes and the first line of the menu.
 - Time spent in interrupts counts in the total but belongs to no process.
 - Processes are grouped by name only, so unrelated programs with the same exe
   name share a row.
-- The wear of a SATA SSD is shown only where the makers agree on the attribute
-  (Samsung, Micron and Crucial, and disks with "SSD life left"), and it never
-  raises a warning. Disks behind most USB adapters give no values at all.
+- The wear of an SSD raises a warning for NVMe disks only: for SATA the makers do not
+  agree on the value. Disks behind most USB adapters give no values at all.
 - An NVMe media error or a reallocated sector is counted for the life of the
   disk, so such a disk stays amber.
 - A drive without a letter (mounted into a folder) is not listed.

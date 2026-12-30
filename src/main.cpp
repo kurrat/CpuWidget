@@ -40,6 +40,7 @@ const UINT kTrayMessage = WM_APP + 1;
 const UINT kDrivesMessage = WM_APP + 2;  // the drive monitor has a new list
 const UINT kRemoteMessage = WM_APP + 3;  // news of another PC; wParam: id, lParam: RemoteEvent
 const UINT_PTR kTimerId = 1;
+const UINT_PTR kClickTimerId = 2;  // of a drives window: a click that may become a double click
 const size_t kHistory = 60;
 const int kNoPosition = -100000;
 const size_t kMaxRemotes = 8;
@@ -52,6 +53,7 @@ const double kCommitAlert = 95;
 enum MenuId : UINT {
   IDM_SHOW = 100,
   IDM_DRIVES,
+  IDM_DRIVEACTIVITY,
   IDM_NETWORK,
   IDM_NETWORKDETAILS,
   IDM_TOPMOST,
@@ -68,16 +70,10 @@ enum MenuId : UINT {
   IDM_INTERVAL = 400,    // + index into kIntervals
   IDM_ROWS = 500,        // + row count
   IDM_REMOTEROWS = 600,  // + row count
-  IDM_DRIVEVIEW = 700,   // + DriveView
   IDM_REMOTE = 1000,     // + 4 * index of the remote + RemoteAction
 };
 
 enum RemoteAction : UINT { kRemoteShow, kRemoteDrives, kRemoteNetwork, kRemoteRemove };
-
-// What the rows of the drives windows show; a click goes on to the next.
-enum DriveView { kViewFree, kViewActivity, kViewDetails };
-const int kDriveViews = 3;
-const wchar_t* const kDriveViewNames[] = {L"Free space", L"Activity", L"Disk details"};
 
 const int kIntervals[] = {500, 1000, 2000, 5000};
 const wchar_t* const kIntervalNames[] = {L"0.5 s", L"1 s", L"2 s", L"5 s"};
@@ -111,7 +107,7 @@ struct Settings {
   int alertPercent = 85;  // total load that counts as "high"
   int alertSeconds = 20;  // how long it must last
   int drives = 0;         // second window: drives and how full they are
-  int driveView = kViewFree;
+  int driveActivity = 1;  // a second line per drive: read, written, temperature
   int drivesX = kNoPosition;
   int drivesY = kNoPosition;
   int network = 0;         // third window: the network interfaces and their traffic
@@ -154,6 +150,7 @@ struct DrivesPanel {
   int* y = nullptr;
   UINT dpi = 96;
   HFONT font = nullptr;
+  HFONT fontSmall = nullptr;
 
   std::vector<DriveInfo> drives;
   std::vector<DiskRate> rates;  // of those that have any
@@ -265,7 +262,7 @@ void loadSettings() {
   s.alertPercent = std::clamp(readInt(L"AlertPercent", s.alertPercent), 1, 100);
   s.alertSeconds = std::clamp(readInt(L"AlertSeconds", s.alertSeconds), 1, 3600);
   s.drives = readInt(L"Drives", s.drives) != 0;
-  s.driveView = std::clamp(readInt(L"DriveView", s.driveView), 0, kDriveViews - 1);
+  s.driveActivity = readInt(L"DriveActivity", s.driveActivity) != 0;
   s.drivesX = readInt(L"DrivesX", s.drivesX);
   s.drivesY = readInt(L"DrivesY", s.drivesY);
   s.network = readInt(L"Network", s.network) != 0;
@@ -311,7 +308,7 @@ void saveSettings() {
   writeInt(L"AlertPercent", s.alertPercent);
   writeInt(L"AlertSeconds", s.alertSeconds);
   writeInt(L"Drives", s.drives);
-  writeInt(L"DriveView", s.driveView);
+  writeInt(L"DriveActivity", s.driveActivity);
   writeInt(L"DrivesX", s.drivesX);
   writeInt(L"DrivesY", s.drivesY);
   writeInt(L"Network", s.network);
@@ -440,7 +437,9 @@ void createFonts(CpuPanel& panel) {
 
 void createFonts(DrivesPanel& panel) {
   if (panel.font) DeleteObject(panel.font);
+  if (panel.fontSmall) DeleteObject(panel.fontSmall);
   panel.font = makeFont(scale(panel.dpi, 13), FW_NORMAL);
+  panel.fontSmall = makeFont(scale(panel.dpi, 11), FW_NORMAL);
 }
 
 void createFonts(NetPanel& panel) {
@@ -456,7 +455,8 @@ void deleteFonts(CpuPanel& panel) {
 
 void deleteFonts(DrivesPanel& panel) {
   if (panel.font) DeleteObject(panel.font);
-  panel.font = nullptr;
+  if (panel.fontSmall) DeleteObject(panel.fontSmall);
+  panel.font = panel.fontSmall = nullptr;
 }
 
 void deleteFonts(NetPanel& panel) {
@@ -471,27 +471,43 @@ int panelRows(const CpuPanel& panel) {
 // Where the memory line is; the rows follow it.
 int rowsTop(const CpuPanel& panel) { return scale(panel.dpi, 10) + scale(panel.dpi, 42); }
 
+// Between the memory line and the rows, with a line in its middle.
+int memoryGap(const CpuPanel& panel) { return panelRows(panel) > 0 ? scale(panel.dpi, 9) : 0; }
+
 SIZE panelSize(const CpuPanel& panel) {
   const UINT dpi = panel.dpi;
   const int pad = scale(dpi, 10);
   const int rows = 1 + panelRows(panel);  // the first is the memory line
-  return SIZE{scale(dpi, 236), pad + scale(dpi, 42) + rows * scale(dpi, 20) + pad - scale(dpi, 2)};
+  return SIZE{scale(dpi, 236), pad + scale(dpi, 42) + rows * scale(dpi, 20) + memoryGap(panel) + pad - scale(dpi, 2)};
 }
 
 // The drives window of another PC starts with a row that names the PC.
 int titleRows(const DrivesPanel& panel) { return panel.remote ? 1 : 0; }
 
-// Rows below the title: one per drive, or one that says the list is being read.
-int driveRows(const DrivesPanel& panel) {
-  if (!panel.drives.empty()) return static_cast<int>(panel.drives.size());
-  return !panel.remote || panel.remote->connected ? 1 : 0;
+// The activity of a drive; null if there are no figures for it.
+const DiskRate* rateOf(const DrivesPanel& panel, const DriveInfo& drive) {
+  for (const DiskRate& rate : panel.rates)
+    if (rate.letter == drive.letter) return &rate;
+  return nullptr;
+}
+
+// From one row to the next. A drive with figures has a second, smaller line.
+int driveHeight(const DrivesPanel& panel, const DriveInfo& drive) {
+  const bool second = g.settings.driveActivity && rateOf(panel, drive);
+  return scale(panel.dpi, 20) + (second ? scale(panel.dpi, 14) : 0);
+}
+
+// While the list is being read, a row says so.
+bool readingDrives(const DrivesPanel& panel) {
+  return panel.drives.empty() && (!panel.remote || panel.remote->connected);
 }
 
 // As wide as the widget.
 SIZE panelSize(const DrivesPanel& panel) {
   const UINT dpi = panel.dpi;
-  const int rows = titleRows(panel) + driveRows(panel);
-  return SIZE{scale(dpi, 236), scale(dpi, 10) + rows * scale(dpi, 20) + scale(dpi, 10) - scale(dpi, 2)};
+  int rows = (titleRows(panel) + (readingDrives(panel) ? 1 : 0)) * scale(dpi, 20);
+  for (const DriveInfo& drive : panel.drives) rows += driveHeight(panel, drive);
+  return SIZE{scale(dpi, 236), scale(dpi, 10) + rows + scale(dpi, 10) - scale(dpi, 2)};
 }
 
 // Like the drives window: a title for another PC, then a row per interface, or
@@ -511,10 +527,13 @@ SIZE panelSize(const NetPanel& panel) {
 
 // The drive whose row is at this height of the drives window, or null.
 const DriveInfo* driveAt(const DrivesPanel& panel, int y) {
-  const int offset = y - scale(panel.dpi, 10) - titleRows(panel) * scale(panel.dpi, 20);
-  if (offset < 0) return nullptr;
-  const size_t index = static_cast<size_t>(offset / scale(panel.dpi, 20));
-  return index < panel.drives.size() ? &panel.drives[index] : nullptr;
+  int top = scale(panel.dpi, 10) + titleRows(panel) * scale(panel.dpi, 20);
+  if (y < top) return nullptr;
+  for (const DriveInfo& drive : panel.drives) {
+    top += driveHeight(panel, drive);
+    if (y < top) return &drive;
+  }
+  return nullptr;
 }
 
 // Sizes as Explorer shows them: 1 GB is 1024 MB.
@@ -593,19 +612,6 @@ const wchar_t* healthName(DriveHealth health) {
     case DriveHealth::Unhealthy: return L"Unhealthy";
     default: return L"Unknown";
   }
-}
-
-// The right-hand text of a row while disk details are shown.
-std::wstring driveDetailText(const DriveInfo& drive) {
-  if (!drive.problem.empty()) return drive.problem;
-  if (drive.health >= DriveHealth::Warning) return healthName(drive.health);
-  std::wstring text;
-  if (drive.temperature >= 0) text = std::to_wstring(drive.temperature) + L" \u00B0C";
-  if (drive.lifeUsed >= 0) {
-    if (!text.empty()) text += L" \u00B7 ";
-    text += std::to_wstring(drive.lifeUsed) + L" % worn";
-  }
-  return text;
 }
 
 // Calls `action` with every window there is.
@@ -699,6 +705,29 @@ RECT barOf(const RECT& area, double percent) {
 void fillBar(HDC dc, const RECT& area, double percent, COLORREF colour) {
   const RECT bar = barOf(area, percent);
   if (bar.right > bar.left) fillRect(dc, bar, blend(colour, kBackground, 0.38));
+}
+
+// The second line of a drive: read, written, temperature. `area` is the whole line.
+void paintDriveActivity(HDC dc, UINT dpi, const RECT& area, const DiskRate& rate, int temperature) {
+  RECT cell = area;
+  cell.left += scale(dpi, 5);
+  auto draw = [&](const wchar_t* sign, double value) {
+    wchar_t text[32];
+    formatRate(text, 32, value);
+    SetTextColor(dc, kTextDim);
+    DrawTextW(dc, sign, -1, &cell, DT_LEFT | kRowText);
+    RECT number = cell;
+    number.left += scale(dpi, 13);
+    SetTextColor(dc, value >= 1.0 ? kText : kTextDim);
+    DrawTextW(dc, text, -1, &number, DT_LEFT | kRowText);
+    cell.left += scale(dpi, 72);
+  };
+  draw(L"R", rate.read);
+  draw(L"W", rate.written);
+  if (temperature < 0) return;
+  cell.right -= scale(dpi, 5);
+  SetTextColor(dc, kTextDim);
+  DrawTextW(dc, (std::to_wstring(temperature) + L" \u00B0C").c_str(), -1, &cell, DT_RIGHT | kRowText);
 }
 
 // Text at the right end of a row, on at most `widest` pixels. Returns where it starts.
@@ -812,6 +841,11 @@ void paint(const CpuPanel& panel, HDC target) {
   const Memory& memory = panel.sample.memory;
   paintMemory(dc, dpi, RECT{pad, y, width - pad, y + rowHeight}, memory);
   y += rowPitch;
+  if (const int gap = memoryGap(panel)) {
+    const int middle = y + (gap - scale(dpi, 2)) / 2;  // a row ends 2 above the next
+    fillRect(dc, RECT{pad, middle, width - pad, middle + scale(dpi, 1)}, kFrame);
+    y += gap;
+  }
 
   const bool byMemory = g.settings.memoryRows != 0;
   const std::vector<ProcGroup>& groups = byMemory ? memory.groups : panel.sample.groups;
@@ -851,71 +885,57 @@ void paint(const DrivesPanel& panel, HDC target) {
     drawHeading(dc, dpi, *panel.remote, row);
     OffsetRect(&row, 0, rowPitch);
   }
-  if (panel.drives.empty() && driveRows(panel) > 0) {
+  if (readingDrives(panel)) {
     SetTextColor(dc, kTextDim);
     DrawTextW(dc, L"Reading drives\u2026", -1, &row, DT_LEFT | kRowText);
   }
 
-  const int view = g.settings.driveView;
   for (const DriveInfo& drive : panel.drives) {
-    const DiskRate* rate = nullptr;
-    for (const DiskRate& one : panel.rates)
-      if (one.letter == drive.letter) rate = &one;
-    const bool activity = view == kViewActivity && rate;
-    const bool details = view == kViewDetails;
+    const DiskRate* const rate = rateOf(panel, drive);
+    const int pitch = driveHeight(panel, drive);
+    const bool second = pitch > rowPitch;
+    const int bottom = row.top + pitch - scale(dpi, 2);  // of the second line, if there is one
 
     // Health: a strip at the left end of the row.
-    RECT strip{row.left, row.top, row.left + scale(dpi, 3), row.bottom};
+    RECT strip{row.left, row.top, row.left + scale(dpi, 3), bottom};
     fillRect(dc, strip, healthColour(drive.health));
 
-    // A bar on a track: how full the drive is, how busy, or how worn the disk.
+    // A bar on a track: how full the drive is.
     RECT track{strip.right + scale(dpi, 2), row.top, row.right, row.bottom};
-    fillRect(dc, track, kPanel);
-    if (activity) {
-      fillBar(dc, track, rate->busy, loadColour(rate->busy));
-    } else {
-      double level = 0;
-      if (details)
-        level = std::max(drive.lifeUsed, 0);
-      else if (drive.available)
-        level = drive.total ? 100.0 - percentOf(drive.free, drive.total) : 0.0;
-      fillBar(dc, track, level, fullColour(level));
-      if (rate) {  // how busy it is: a line along the lower edge
-        RECT line = barOf(track, rate->busy);
-        line.top = line.bottom - scale(dpi, 2);
-        if (line.right > line.left) fillRect(dc, line, loadColour(rate->busy));
-      }
+    fillRect(dc, RECT{track.left, track.top, track.right, bottom}, kPanel);
+    const double level = drive.available && drive.total ? 100.0 - percentOf(drive.free, drive.total) : 0.0;
+    fillBar(dc, track, level, fullColour(level));
+    if (rate) {  // how busy it is: a line along the lower edge
+      RECT line = barOf(track, rate->busy);
+      line.top = line.bottom - scale(dpi, 2);
+      if (line.right > line.left) fillRect(dc, line, loadColour(rate->busy));
     }
 
+    std::wstring text = L"offline";
+    if (drive.available) {
+      wchar_t amount[32];
+      formatBytes(amount, 32, drive.free);
+      text = std::wstring(amount) + L" free";
+    }
+    const int valueLeft =
+        drawValue(dc, dpi, row, text, drive.available ? kText : kTextDim, track.right - track.left);
+
+    // Of a disk that is not healthy the reason instead of the label.
     const bool unwell = drive.health >= DriveHealth::Warning;
-    int valueLeft;
-    if (activity) {
-      valueLeft = drawRates(dc, dpi, row, L"R", rate->read, L"W", rate->written);
-    } else {
-      std::wstring text;
-      if (!drive.available) {
-        text = L"offline";
-      } else if (details) {
-        text = driveDetailText(drive);
-      } else {
-        wchar_t amount[32];
-        formatBytes(amount, 32, drive.free);
-        text = std::wstring(amount) + L" free";
-      }
-      const COLORREF colour =
-          !drive.available ? kTextDim : (details && unwell ? healthColour(drive.health) : kText);
-      // Leaves room for the name.
-      valueLeft = drawValue(dc, dpi, row, text, colour, (track.right - track.left) * 6 / 10);
-    }
-
-    const std::wstring& what = details && !drive.device.empty() ? drive.device : drive.label;
+    std::wstring what = drive.label;
+    if (unwell) what = drive.problem.empty() ? healthName(drive.health) : drive.problem;
     std::wstring label{drive.letter, L':'};
     if (!what.empty()) label += L"  " + what;
-    SetTextColor(dc, unwell ? healthColour(drive.health)  // the name too: the strip is small
-                            : (drive.available ? kText : kTextDim));
+    SetTextColor(dc, unwell ? healthColour(drive.health) : (drive.available ? kText : kTextDim));
     RECT name{track.left + scale(dpi, 5), row.top, valueLeft - scale(dpi, 6), row.bottom};
     DrawTextW(dc, label.c_str(), -1, &name, DT_LEFT | DT_END_ELLIPSIS | kRowText);
-    OffsetRect(&row, 0, rowPitch);
+
+    if (second) {
+      SelectObject(dc, panel.fontSmall);
+      paintDriveActivity(dc, dpi, RECT{track.left, row.bottom, track.right, bottom}, *rate, drive.temperature);
+      SelectObject(dc, panel.font);
+    }
+    OffsetRect(&row, 0, pitch);
   }
 }
 
@@ -1221,6 +1241,31 @@ void layoutDrives(DrivesPanel& panel) {
   layout(net);
 }
 
+// Shows or hides the second lines. A network window just below the drives window
+// moves up or down with its lower edge.
+void setDriveActivity(bool on) {
+  auto lowerEdge = [](const DrivesPanel& panel) { return static_cast<int>(*panel.y + panelSize(panel).cy); };
+  std::vector<DrivesPanel*> panels{&g.disks};
+  for (const auto& remote : g.remotes) panels.push_back(&remote->disks);
+  std::vector<int> before;
+  for (const DrivesPanel* panel : panels) before.push_back(lowerEdge(*panel));
+
+  g.settings.driveActivity = on;
+  for (size_t i = 0; i < panels.size(); ++i) {
+    DrivesPanel& panel = *panels[i];
+    NetPanel& net = panel.remote ? panel.remote->net : g.net;
+    const int reach = scale(panel.dpi, 24);
+    const int gap = *net.y - before[i];
+    const int shift = lowerEdge(panel) - before[i];
+    if (*net.x != kNoPosition && abs(*net.x - *panel.x) <= reach && gap >= 0 && gap <= reach) {
+      if (*net.x == net.placedAt.x && *net.y == net.placedAt.y) net.placedAt.y += shift;
+      *net.y += shift;
+      layout(net);
+    }
+    layout(panel);
+  }
+}
+
 // Shows or hides all windows as the settings say.
 void showWindows() {
   const Settings& s = g.settings;
@@ -1282,21 +1327,27 @@ void sampleArrived(CpuPanel& panel) {
   repaint(panel.hwnd);
 }
 
+void ratesArrived(DrivesPanel& panel, std::vector<DiskRate>&& rates) {
+  const LONG height = panelSize(panel).cy;
+  panel.rates = std::move(rates);
+  if (panelSize(panel).cy != height)
+    layoutDrives(panel);  // not each time: it would undo a drag that is going on
+  else
+    repaint(panel.hwnd);
+}
+
 void networkArrived(NetPanel& panel, std::vector<NetRate>&& interfaces) {
   const int rows = netRows(panel);
   panel.interfaces = std::move(interfaces);
   panel.haveInterfaces = true;
   if (netRows(panel) != rows)
-    layout(panel);  // not each time: it would undo a drag that is going on
+    layout(panel);  // not each time, as above
   else
     repaint(panel.hwnd);
 }
 
 void tick() {
-  if (g.settings.drives) {
-    g.disks.rates = g.diskActivity.sample(localLetters(g.disks.drives));
-    repaint(g.disks.hwnd);
-  }
+  if (g.settings.drives) ratesArrived(g.disks, g.diskActivity.sample(localLetters(g.disks.drives)));
   if (g.settings.network) networkArrived(g.net, g.netActivity.sample());
 
   Sample fresh;
@@ -1425,8 +1476,7 @@ void onRemoteChanged(int id, RemoteEvent what) {
       break;
     case RemoteEvent::Disks:
       if (!remote.connected) break;
-      remote.disks.rates = std::move(data.disks);
-      repaint(remote.disks.hwnd);
+      ratesArrived(remote.disks, std::move(data.disks));
       break;
     case RemoteEvent::Network:
       if (!data.haveNetwork || !remote.connected) break;
@@ -1575,9 +1625,6 @@ void onCommand(UINT id) {
   Settings& s = g.settings;
   if (id >= IDM_REMOTE && id < IDM_REMOTE + 4 * g.remotes.size()) {
     onRemoteCommand((id - IDM_REMOTE) / 4, (id - IDM_REMOTE) % 4);
-  } else if (id >= IDM_DRIVEVIEW && id < IDM_DRIVEVIEW + kDriveViews) {
-    s.driveView = static_cast<int>(id - IDM_DRIVEVIEW);
-    repaintAll();
   } else if (id >= IDM_REMOTEROWS && id <= IDM_REMOTEROWS + 20) {
     s.remoteRows = static_cast<int>(id - IDM_REMOTEROWS);
     for (const auto& remote : g.remotes) layout(remote->cpu);
@@ -1597,6 +1644,9 @@ void onCommand(UINT id) {
         break;
       case IDM_DRIVES:
         setDrives(!s.drives);
+        break;
+      case IDM_DRIVEACTIVITY:
+        setDriveActivity(!s.driveActivity);
         break;
       case IDM_NETWORK:
         setNetwork(!s.network);
@@ -1680,10 +1730,6 @@ void showMenu() {
     AppendMenuW(rows, checked(s.rows == value), IDM_ROWS + value, label);
   }
 
-  HMENU driveView = CreatePopupMenu();
-  for (int i = 0; i < kDriveViews; ++i)
-    AppendMenuW(driveView, checked(s.driveView == i), IDM_DRIVEVIEW + static_cast<UINT>(i), kDriveViewNames[i]);
-
   // Other PCs: a submenu each, then what is common to them.
   HMENU remotes = CreatePopupMenu();
   for (size_t i = 0; i < g.remotes.size(); ++i) {
@@ -1719,7 +1765,7 @@ void showMenu() {
   AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(menu, checked(s.visible), IDM_SHOW, L"Show widget");
   AppendMenuW(menu, checked(s.drives), IDM_DRIVES, L"Show drives");
-  AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(driveView), L"Drives show");
+  AppendMenuW(menu, checked(s.driveActivity), IDM_DRIVEACTIVITY, L"Show drive activity");
   AppendMenuW(menu, checked(s.network), IDM_NETWORK, L"Show network");
   AppendMenuW(menu, checked(s.networkDetails), IDM_NETWORKDETAILS, L"Show network details");
   AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(remotes), L"Remotes");
@@ -1799,8 +1845,10 @@ void clicked(const CpuPanel& panel, int y) {
   if (y >= rowsTop(panel)) onCommand(IDM_MEMORYROWS);
 }
 
+// Waits whether it becomes a double click: the window changes its height, and the
+// second click would meet another row, or another program.
 void clicked(const DrivesPanel& panel, int y) {
-  if (driveAt(panel, y)) onCommand(IDM_DRIVEVIEW + static_cast<UINT>((g.settings.driveView + 1) % kDriveViews));
+  if (driveAt(panel, y)) SetTimer(panel.hwnd, kClickTimerId, GetDoubleClickTime(), nullptr);
 }
 
 void clicked(const NetPanel& panel, int) {
@@ -1820,8 +1868,7 @@ bool doubleClicked(const DrivesPanel& panel, int y) {
   const DriveInfo* drive = panel.remote ? nullptr : driveAt(panel, y);
   if (!drive) return false;
   const wchar_t root[] = {drive->letter, L':', L'\\', 0};
-  // Undo what the first of the two clicks switched.
-  onCommand(IDM_DRIVEVIEW + static_cast<UINT>((g.settings.driveView + kDriveViews - 1) % kDriveViews));
+  KillTimer(panel.hwnd, kClickTimerId);  // it was not a single click
   ShellExecuteW(nullptr, L"open", root, nullptr, nullptr, SW_SHOWNORMAL);
   return true;
 }
@@ -1859,6 +1906,13 @@ LRESULT CALLBACK panelProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam
         panel->pressed = false;
         ReleaseCapture();
         clicked(*panel, GET_Y_LPARAM(lParam));
+      }
+      return 0;
+
+    case WM_TIMER:  // of a drives window; those of the main window do not get here
+      if (wParam == kClickTimerId) {
+        KillTimer(hwnd, kClickTimerId);
+        onCommand(IDM_DRIVEACTIVITY);
       }
       return 0;
 
