@@ -14,7 +14,8 @@ namespace {
 const DWORD kLocalMs = 15 * 1000;         // free space of local drives
 const DWORD kNetworkMs = 2 * 60 * 1000;   // network drives: do not keep a server awake
 const DWORD kHealthMs = 30 * 60 * 1000;   // health changes slowly and the query is not free
-const DWORD kDetailsMs = 5 * 60 * 1000;   // temperature, wear and error counts of the disks
+const DWORD kDetailsMs = 60 * 1000;       // temperature, wear and error counts of SSDs
+const DWORD kSpinningMs = 5 * 60 * 1000;  // the same of hard disks: do not keep them awake
 const DWORD kHealthRetryMs = 60 * 1000;   // after a failed query (WMI not up yet at logon)
 const long kWmiTimeoutMs = 10 * 1000;
 
@@ -24,7 +25,9 @@ struct Disk {
   std::wstring name;
   std::wstring problem;
   int temperature = -1;
+  DriveHeat heat = DriveHeat::Normal;
   int lifeUsed = -1;
+  bool spinning = false;
 
   DriveHealth health() const { return std::max(reported, measured); }
 };
@@ -271,7 +274,41 @@ bool readSmart(HANDLE device, Disk& disk) {
   return true;
 }
 
-void readTemperature(HANDLE device, Disk& disk) {
+// From which temperature on a disk is warm and hot, in degrees Celsius.
+struct HeatLimits {
+  int warm;
+  int hot;
+};
+
+// `warning` and `critical` as the disk reports them; many report one or none. A
+// disk whose two are the same would go straight to hot: warm starts below then.
+HeatLimits heatLimits(int warning, int critical, HeatLimits usual) {
+  auto sound = [](int value) { return value >= 40 && value <= 120; };
+  HeatLimits limits = usual;
+  if (sound(critical)) {
+    limits.hot = critical;
+    limits.warm = sound(warning) ? warning : critical - 10;
+  } else if (sound(warning)) {
+    limits.warm = warning;
+    limits.hot = warning + 10;
+  }
+  limits.warm = std::min(limits.warm, limits.hot - 5);
+  return limits;
+}
+
+bool isSpinning(HANDLE device) {
+  STORAGE_PROPERTY_QUERY query{};
+  query.PropertyId = StorageDeviceSeekPenaltyProperty;
+  query.QueryType = PropertyStandardQuery;
+  DEVICE_SEEK_PENALTY_DESCRIPTOR answer{};
+  DWORD bytes = 0;
+  return DeviceIoControl(device, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof(query), &answer, sizeof(answer),
+                         &bytes, nullptr) &&
+         answer.IncursSeekPenalty;
+}
+
+// The temperature, if it is not known yet, and what it means for this disk.
+void readTemperature(HANDLE device, Disk& disk, HeatLimits usual) {
   STORAGE_PROPERTY_QUERY query{};
   query.PropertyId = StorageDeviceTemperatureProperty;
   query.QueryType = PropertyStandardQuery;
@@ -280,16 +317,25 @@ void readTemperature(HANDLE device, Disk& disk) {
     unsigned char raw[512];
   } answer{};
   DWORD bytes = 0;
+  HeatLimits limits = usual;
   if (DeviceIoControl(device, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof(query), &answer,
-                      sizeof(answer), &bytes, nullptr) &&
-      answer.descriptor.InfoCount > 0 && answer.descriptor.TemperatureInfo[0].Temperature > 0)
-    disk.temperature = answer.descriptor.TemperatureInfo[0].Temperature;
+                      sizeof(answer), &bytes, nullptr)) {
+    const STORAGE_TEMPERATURE_DATA_DESCRIPTOR& data = answer.descriptor;
+    if (disk.temperature < 0 && data.InfoCount > 0 && data.TemperatureInfo[0].Temperature > 0)
+      disk.temperature = data.TemperatureInfo[0].Temperature;
+    limits = heatLimits(data.WarningTemperature, data.CriticalTemperature, usual);
+  }
+  if (disk.temperature >= limits.hot)
+    disk.heat = DriveHeat::Hot;
+  else if (disk.temperature >= limits.warm)
+    disk.heat = DriveHeat::Warm;
 }
 
 void readDetails(uint32_t number, Disk& disk) {
   disk.measured = DriveHealth::Unknown;
   disk.problem.clear();
   disk.temperature = -1;
+  disk.heat = DriveHeat::Normal;
   disk.lifeUsed = -1;
 
   wchar_t path[40];
@@ -297,8 +343,11 @@ void readDetails(uint32_t number, Disk& disk) {
   HANDLE device = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                               0, nullptr);
   if (device == INVALID_HANDLE_VALUE) return;
-  if (!readNvme(device, disk)) readSmart(device, disk);
-  if (disk.temperature < 0) readTemperature(device, disk);
+  disk.spinning = isSpinning(device);
+  const bool nvme = readNvme(device, disk);
+  if (!nvme) readSmart(device, disk);
+  readTemperature(device, disk,
+                  nvme ? HeatLimits{70, 80} : (disk.spinning ? HeatLimits{50, 60} : HeatLimits{60, 70}));
   CloseHandle(device);
 }
 
@@ -327,6 +376,7 @@ void readDisks(DriveInfo& drive, const DiskMap& disks) {
       drive.health = disk.health();
       drive.problem = disk.problem;
       drive.temperature = disk.temperature;
+      drive.heat = disk.heat;
       drive.lifeUsed = disk.lifeUsed;
     }
   }
@@ -431,6 +481,7 @@ DWORD WINAPI worker(void*) {
   std::vector<DriveInfo> known;
   ULONGLONG healthDue = 0;
   ULONGLONG detailsDue = 0;
+  ULONGLONG spinningDue = 0;
   ULONGLONG networkDue = 0;
   bool asked = true;  // the first round asks everything
   const HANDLE events[] = {s.quit, s.wake};
@@ -454,8 +505,11 @@ DWORD WINAPI worker(void*) {
       healthDue = GetTickCount64() + (ok ? kHealthMs : kHealthRetryMs);
     }
     if (asked || GetTickCount64() >= detailsDue) {
-      for (auto& [number, disk] : disks) readDetails(number, disk);
+      const bool all = asked || GetTickCount64() >= spinningDue;
+      for (auto& [number, disk] : disks)
+        if (all || !disk.spinning) readDetails(number, disk);
       detailsDue = GetTickCount64() + kDetailsMs;
+      if (all) spinningDue = GetTickCount64() + kSpinningMs;
     }
     now = GetTickCount64();
     const bool network = asked || now >= networkDue;

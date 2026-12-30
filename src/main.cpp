@@ -707,8 +707,22 @@ void fillBar(HDC dc, const RECT& area, double percent, COLORREF colour) {
   if (bar.right > bar.left) fillRect(dc, bar, blend(colour, kBackground, 0.38));
 }
 
+// The temperature of a drive at the right end of `area`, on a coloured ground if
+// it is high. Returns where it starts.
+int drawTemperature(HDC dc, UINT dpi, const RECT& area, const DriveInfo& drive) {
+  const std::wstring text = std::to_wstring(drive.temperature) + L" \u00B0C";
+  SIZE extent{};
+  GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &extent);
+  RECT ground{area.right - extent.cx - 2 * scale(dpi, 5), area.top, area.right, area.bottom};
+  const bool high = drive.heat != DriveHeat::Normal;
+  if (high) fillRect(dc, ground, drive.heat == DriveHeat::Hot ? kHot : kBusy);
+  SetTextColor(dc, high ? kBackground : kTextDim);
+  DrawTextW(dc, text.c_str(), -1, &ground, DT_CENTER | kRowText);
+  return ground.left;
+}
+
 // The second line of a drive: read, written, temperature. `area` is the whole line.
-void paintDriveActivity(HDC dc, UINT dpi, const RECT& area, const DiskRate& rate, int temperature) {
+void paintDriveActivity(HDC dc, UINT dpi, const RECT& area, const DiskRate& rate, const DriveInfo& drive) {
   RECT cell = area;
   cell.left += scale(dpi, 5);
   auto draw = [&](const wchar_t* sign, double value) {
@@ -724,10 +738,7 @@ void paintDriveActivity(HDC dc, UINT dpi, const RECT& area, const DiskRate& rate
   };
   draw(L"R", rate.read);
   draw(L"W", rate.written);
-  if (temperature < 0) return;
-  cell.right -= scale(dpi, 5);
-  SetTextColor(dc, kTextDim);
-  DrawTextW(dc, (std::to_wstring(temperature) + L" \u00B0C").c_str(), -1, &cell, DT_RIGHT | kRowText);
+  if (drive.temperature >= 0) drawTemperature(dc, dpi, area, drive);
 }
 
 // Text at the right end of a row, on at most `widest` pixels. Returns where it starts.
@@ -917,8 +928,9 @@ void paint(const DrivesPanel& panel, HDC target) {
       formatBytes(amount, 32, drive.free);
       text = std::wstring(amount) + L" free";
     }
-    const int valueLeft =
-        drawValue(dc, dpi, row, text, drive.available ? kText : kTextDim, track.right - track.left);
+    int valueLeft = drawValue(dc, dpi, row, text, drive.available ? kText : kTextDim, track.right - track.left);
+    if (!second && drive.heat != DriveHeat::Normal)  // no second line to show it in
+      valueLeft = drawTemperature(dc, dpi, RECT{track.left, row.top, valueLeft - scale(dpi, 5), row.bottom}, drive);
 
     // Of a disk that is not healthy the reason instead of the label.
     const bool unwell = drive.health >= DriveHealth::Warning;
@@ -932,7 +944,7 @@ void paint(const DrivesPanel& panel, HDC target) {
 
     if (second) {
       SelectObject(dc, panel.fontSmall);
-      paintDriveActivity(dc, dpi, RECT{track.left, row.bottom, track.right, bottom}, *rate, drive.temperature);
+      paintDriveActivity(dc, dpi, RECT{track.left, row.bottom, track.right, bottom}, *rate, drive);
       SelectObject(dc, panel.font);
     }
     OffsetRect(&row, 0, pitch);

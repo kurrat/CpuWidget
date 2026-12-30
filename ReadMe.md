@@ -111,8 +111,19 @@ With **Show drive activity** a drive has a second line: what is read (R) and wri
 (W) per second, and the temperature of the disk. Network drives and most RAM disks
 have no such figures and stay at one line.
 
+A high temperature has a coloured ground: amber when the disk is warm, red when it
+is hot. It also shows, in the first line, while the second lines are off. The limits
+are the ones the disk reports itself. Where it reports only one, the other is 10 °C
+from it, and amber starts at least 5 °C below red. Where it reports none:
+
+| Disk | Amber from | Red from |
+| --- | --- | --- |
+| NVMe | 70 °C | 80 °C |
+| SATA SSD | 60 °C | 70 °C |
+| Hard disk | 50 °C | 60 °C |
+
 Local drives are read every 15 seconds, network drives every 2 minutes, the
-disks' values every 5 minutes, the status of Windows every 30 minutes, and all of
+values of SSDs every minute, those of hard disks every 5 minutes, the status of Windows every 30 minutes, and all of
 them when a drive is plugged in, removed or mapped.
 
 ### Network window
@@ -151,8 +162,8 @@ name or the IP address of the other PC. Up to 8 PCs can be added.
   every 5 seconds.
 - The early warning and the drive health notifications work for the other PCs
   too and name the PC. The tray icon and its tip are about this PC only.
-- Memory, activity and network need an agent of version 1.2 or later. With an older
-  one the widget shows the rest: replace the exe and run `install` again.
+- Memory, activity and network need an agent of version 1.2 or later, the colours of
+  the temperature 1.3. With an older one the widget shows the rest: replace the exe and run `install` again.
 - What the rows show and **Percent of one core** apply to all windows. A double click opens nothing in the windows of another PC.
 
 The agent:

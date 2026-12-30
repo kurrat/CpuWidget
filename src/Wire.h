@@ -5,6 +5,7 @@
 //   M <RAM used> <RAM total> <commit used> <commit limit>
 //     { <name> <description> <count> <bytes> }                  each second, before C
 //   C <total> <cpus> { <name> <description> <count> <percent> }  each second
+//   T { <letter> <heat> }                                      with each D, before it
 //   D { <letter> <network> <available> <label> <device> <total> <free>
 //       <health> <problem> <temperature> <life used> }           when the drives change
 //   A { <letter> <read> <written> <busy> }                      each second
@@ -14,6 +15,7 @@
 #pragma once
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "Activity.h"
@@ -27,16 +29,17 @@ const size_t kWireMaxLine = 64 * 1024;  // a longer line is not from an agent
 std::string wireHello(const std::wstring& host);
 std::string wireSample(const Sample& sample);  // with the groups' descriptions
 std::string wireMemory(const Memory& memory);  // with the groups' descriptions
-std::string wireDrives(const std::vector<DriveInfo>& drives);
+std::string wireDrives(const std::vector<DriveInfo>& drives);  // the lines T and D
 std::string wireDisks(const std::vector<DiskRate>& disks);
 std::string wireNetwork(const std::vector<NetRate>& network);
 
-enum class WireLine { Unknown, Hello, Memory, Sample, Drives, Disks, Network };
+enum class WireLine { Unknown, Hello, Memory, Sample, Heat, Drives, Disks, Network };
 
 struct WireData {
   std::wstring host;
   Sample sample;  // a line C leaves its memory empty
   Memory memory;
+  std::vector<std::pair<wchar_t, DriveHeat>> heat;  // by letter; a line D leaves it out
   std::vector<DriveInfo> drives;
   std::vector<DiskRate> disks;
   std::vector<NetRate> network;

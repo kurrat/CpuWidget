@@ -130,7 +130,14 @@ bool handleLine(Watch& w, std::string& line, bool& greeted) {
       w.data.haveSample = true;
       what = RemoteEvent::Sample;
       break;
+    case WireLine::Heat:  // the drives it belongs to follow
+      w.data.heat = std::move(read.heat);
+      LeaveCriticalSection(&w.lock);
+      return true;
     case WireLine::Drives:
+      for (DriveInfo& drive : read.drives)
+        for (const auto& [letter, heat] : w.data.heat)
+          if (letter == drive.letter) drive.heat = heat;
       w.data.drives = std::move(read.drives);
       w.data.haveDrives = true;
       what = RemoteEvent::Drives;

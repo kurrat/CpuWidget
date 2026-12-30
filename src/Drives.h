@@ -9,6 +9,8 @@
 
 enum class DriveHealth { Unknown, Healthy, Warning, Unhealthy };  // worst last
 
+enum class DriveHeat { Normal, Warm, Hot };  // measured by the limits of the disk
+
 struct DriveInfo {
   wchar_t letter = 0;
   bool network = false;
@@ -21,6 +23,7 @@ struct DriveInfo {
   DriveHealth health = DriveHealth::Unknown;
   std::wstring problem;   // what the disk's values show, e.g. "pending sectors: 8"; else empty
   int temperature = -1;   // degrees Celsius, -1: not known
+  DriveHeat heat = DriveHeat::Normal;
   int lifeUsed = -1;      // percent of an SSD's rated life, -1: not known
 
   bool operator==(const DriveInfo&) const = default;

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "Activity.h"
@@ -15,6 +16,7 @@ struct RemoteData {
   std::wstring host;  // as the PC names itself
   bool haveSample = false;
   Sample sample;  // the latest
+  std::vector<std::pair<wchar_t, DriveHeat>> heat;  // is in the drives too, once they have come
   bool haveDrives = false;
   std::vector<DriveInfo> drives;
   std::vector<DiskRate> disks;  // empty until the first one has come
