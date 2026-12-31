@@ -137,7 +137,7 @@ Health is the worse of two sources:
 With **Show drive activity** a drive has a second line: what is read (R) and written
 (W) per second, and the temperature of the disk. Network drives and most RAM disks
 have no such figures and stay at one line. While Windows has the disk switched off,
-the line says `sleeping`.
+the line says `sleeping`. A rate is grey at 0, white above, and blue from 10 MB per second.
 
 A high temperature has a coloured ground: amber when the disk is warm, red when it
 is hot. It also shows, in the first line, while the second lines are off. The limits
@@ -166,6 +166,8 @@ One row per connected network interface: network cards first, then virtual ones
 
 - The arrows are what is received (down) and sent (up) per second, in bytes as for
   the drives: 1 Gbps is about 119 MB per second.
+- A rate is grey at 0, white in KB, and blue from 1 MB per second, so that a
+  download stands out.
 - The bar is the share of the link's speed, of the busier of the two directions.
 - With details a row shows the name of the hardware and the speed of the link.
 - An interface that is plugged in appears within 5 seconds.

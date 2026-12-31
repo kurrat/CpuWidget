@@ -45,3 +45,4 @@ Versions 1.1 to 1.3 added the drives and network windows, memory and other PCs;
 - I/O per group (it is in the process snapshot); click a row to end or inspect the group.
 - Load per core as a strip of small bars; GPU load.
 - Light theme, configurable colours.
+- Screenshots for `ReadMe.md`: take them on a PC (or with sample data) that shows no private process, drive or share names.

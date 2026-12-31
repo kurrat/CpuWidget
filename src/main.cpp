@@ -90,6 +90,12 @@ const COLORREF kTextDim = RGB(150, 150, 158);
 const COLORREF kCalm = RGB(92, 200, 120);
 const COLORREF kBusy = RGB(240, 190, 70);
 const COLORREF kHot = RGB(245, 95, 95);
+const COLORREF kFast = RGB(90, 190, 255);  // a high transfer rate, which is not a warning
+
+// From these rates on, in bytes per second, a number has that colour. For the network
+// it is where the unit changes to MB; drives often write a few MB in the background.
+const double kFastNetwork = 1000.0 * 1024.0;
+const double kFastDrive = 10.0 * 1024.0 * 1024.0;
 
 struct Settings {
   int x = kNoPosition;
@@ -566,6 +572,11 @@ void formatRate(wchar_t* out, size_t size, double rate) {
   }
 }
 
+COLORREF rateColour(double rate, double fast) {
+  if (rate >= fast) return kFast;
+  return rate >= 1.0 ? kText : kTextDim;
+}
+
 // The speed of a link, in the units it is sold in: 1 Gbps is 1000 Mbps.
 std::wstring linkSpeed(uint64_t bitsPerSecond) {
   const double mbps = static_cast<double>(bitsPerSecond) / 1e6;
@@ -738,7 +749,7 @@ void paintDriveActivity(HDC dc, UINT dpi, const RECT& area, const DiskRate& rate
     DrawTextW(dc, sign, -1, &cell, DT_LEFT | kRowText);
     RECT number = cell;
     number.left += scale(dpi, 13);
-    SetTextColor(dc, value >= 1.0 ? kText : kTextDim);
+    SetTextColor(dc, rateColour(value, kFastDrive));
     DrawTextW(dc, text, -1, &number, DT_LEFT | kRowText);
     cell.left += scale(dpi, 72);
   };
@@ -767,7 +778,7 @@ int drawRates(HDC dc, UINT dpi, const RECT& row, const wchar_t* firstSign, doubl
   auto draw = [&](const wchar_t* sign, double rate) {
     wchar_t text[32];
     formatRate(text, 32, rate);
-    SetTextColor(dc, rate >= 1.0 ? kText : kTextDim);
+    SetTextColor(dc, rateColour(rate, kFastNetwork));
     DrawTextW(dc, text, -1, &cell, DT_RIGHT | kRowText);
     RECT mark = cell;
     mark.left += scale(dpi, 7);
