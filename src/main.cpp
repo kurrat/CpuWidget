@@ -892,7 +892,7 @@ void paint(const CpuPanel& panel, HDC target) {
     else
       formatPercent(text, 64, group.percent, panel.sample.cpuCount);
     RECT value{row.right - scale(dpi, 56), row.top, row.right - scale(dpi, 5), row.bottom};
-    SetTextColor(dc, !byMemory && ranked[i].idle ? kTextDim : kText);
+    SetTextColor(dc, !byMemory && ranked[i].overdue ? kTextDim : kText);
     DrawTextW(dc, text, -1, &value, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     const std::wstring label = groupLabel(group, true, panel.remote != nullptr);

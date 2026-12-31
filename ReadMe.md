@@ -71,10 +71,16 @@ a click, the memory it uses. A group is listed by the description stored in its 
 does; an exe without a description keeps its name. The tray icon is a bar as high as the load.
 
 The numbers are those of the moment, but the order of the CPU rows goes by the average
-of about the last 5 seconds, and a row moves up only when it is clearly ahead, so
+of about the last 10 seconds, and a row moves up only when it is clearly ahead, so
 that the list stays readable. For a moment a lower number may stand above a higher
-one. A group that stops using the CPU turns grey and leaves after 3 seconds. The tip
-of the tray icon lists the busiest groups of the moment.
+one. The tip of the tray icon lists the busiest groups of the moment.
+
+A group that stops using the CPU turns grey after 3 seconds and leaves 3 seconds later.
+Many programs do a little work every few seconds, though. The widget learns the rhythm
+of those that keep coming back: such a group keeps its row, with 0.0 %, for twice its
+usual pause, and its place goes by a longer average. So grey means that a group is
+probably finished. It leaves after 30 seconds at the latest. The rhythms are kept in
+memory only and forgotten after 5 minutes without the group.
 
 Colours: green below 60 %, amber from 60 %, red from 85 %. The bar of the memory
 line: amber from 75 %, red from 90 %.
