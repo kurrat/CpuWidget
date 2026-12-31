@@ -22,6 +22,7 @@
 #include "Activity.h"
 #include "Descriptions.h"
 #include "Drives.h"
+#include "Ranking.h"
 #include "Remote.h"
 #include "Sampler.h"
 #include "resource.h"
@@ -136,6 +137,7 @@ struct CpuPanel {
   HFONT fontText = nullptr;
 
   Sample sample;
+  Ranking ranking;  // its groups in the order of the rows
   bool haveSample = false;
   std::deque<double> history;
 
@@ -876,10 +878,11 @@ void paint(const CpuPanel& panel, HDC target) {
   }
 
   const bool byMemory = g.settings.memoryRows != 0;
-  const std::vector<ProcGroup>& groups = byMemory ? memory.groups : panel.sample.groups;
+  const std::vector<RankedGroup>& ranked = panel.ranking.rows();
+  const int count = static_cast<int>(byMemory ? memory.groups.size() : ranked.size());
   for (int i = 0; i < rows; ++i, y += rowPitch) {
-    if (!panel.haveSample || i >= static_cast<int>(groups.size())) continue;
-    const ProcGroup& group = groups[i];
+    if (!panel.haveSample || i >= count) continue;
+    const ProcGroup& group = byMemory ? memory.groups[i] : ranked[i].group;
     RECT row{pad, y, width - pad, y + rowHeight};
 
     const double share = byMemory ? percentOf(group.bytes, memory.total) : group.percent;
@@ -889,7 +892,7 @@ void paint(const CpuPanel& panel, HDC target) {
     else
       formatPercent(text, 64, group.percent, panel.sample.cpuCount);
     RECT value{row.right - scale(dpi, 56), row.top, row.right - scale(dpi, 5), row.bottom};
-    SetTextColor(dc, kText);
+    SetTextColor(dc, !byMemory && ranked[i].idle ? kTextDim : kText);
     DrawTextW(dc, text, -1, &value, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 
     const std::wstring label = groupLabel(group, true, panel.remote != nullptr);
@@ -1328,6 +1331,7 @@ void repaint(HWND hwnd) {
 // The panel has a new sample: history, early warning, repaint.
 void sampleArrived(CpuPanel& panel) {
   panel.haveSample = true;
+  panel.ranking.update(panel.sample.groups, GetTickCount64());
   panel.history.push_back(panel.sample.total);
   while (panel.history.size() > kHistory) panel.history.pop_front();
 
@@ -1457,6 +1461,7 @@ void setOffline(Remote& remote) {
   remote.connected = false;
   CpuPanel& cpu = remote.cpu;
   cpu.sample = Sample{};
+  cpu.ranking.clear();
   cpu.haveSample = false;
   cpu.history.clear();
   cpu.highSince = 0;

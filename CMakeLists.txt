@@ -8,7 +8,7 @@ cmake_minimum_required(VERSION 3.25)
 # ---------------------------------------------------------------------------
 # The one place the version is set: it reaches the exe's version info and the tray menu
 # through version.h.
-project(CpuWidget VERSION 1.3.2 LANGUAGES CXX)
+project(CpuWidget VERSION 1.3.3 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -29,6 +29,7 @@ add_executable(CpuWidget WIN32
   src/Drives.cpp
   src/Wire.cpp
   src/Remote.cpp
+  src/Ranking.cpp
   src/CpuWidget.rc
 )
 

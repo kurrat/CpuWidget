@@ -70,6 +70,12 @@ a click, the memory it uses. A group is listed by the description stored in its 
 (`Microsoft Defender Antimalware Service` instead of `MsMpEng`), as Task Manager
 does; an exe without a description keeps its name. The tray icon is a bar as high as the load.
 
+The numbers are those of the moment, but the order of the CPU rows goes by the average
+of about the last 5 seconds, and a row moves up only when it is clearly ahead, so
+that the list stays readable. For a moment a lower number may stand above a higher
+one. A group that stops using the CPU turns grey and leaves after 3 seconds. The tip
+of the tray icon lists the busiest groups of the moment.
+
 Colours: green below 60 %, amber from 60 %, red from 85 %. The bar of the memory
 line: amber from 75 %, red from 90 %.
 
@@ -316,6 +322,7 @@ exes and the first line of the menu.
 | Path | What |
 | --- | --- |
 | `src/Sampler.h`, `.cpp` | Measuring; no UI |
+| `src/Ranking.h`, `.cpp` | The order of the CPU rows; no UI |
 | `src/Activity.h`, `.cpp` | Transfer rates of the drives and the network interfaces; no UI |
 | `src/Descriptions.h`, `.cpp` | File description per exe name, cached |
 | `src/Drives.h`, `.cpp` | Free space and health of the drives, on its own thread; no UI |

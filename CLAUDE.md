@@ -14,7 +14,7 @@ for behaviour and limits, `PLAN.md` for scope and later ideas.
 
 ## Rules
 - Keep each a small exe on its own: no third-party libraries, no extra DLLs.
-- `Sampler`, `Activity`, `Drives`, `Wire`, `Remote` and `Share` have no UI code; `main.cpp` does no
+- `Sampler`, `Ranking`, `Activity`, `Drives`, `Wire`, `Remote` and `Share` have no UI code; `main.cpp` does no
   measuring and no networking.
 - The agent only sends: it never reads what a client sends. `Wire.cpp` keeps every
   value it reads from the network within its range.

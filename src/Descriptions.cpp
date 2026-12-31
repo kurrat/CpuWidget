@@ -87,7 +87,7 @@ std::wstring fileDescription(const std::wstring& path) {
 const std::wstring& describeProcess(const std::wstring& name, uint32_t pid) {
   if (cache.size() > 4000) cache.clear();
   Entry& entry = cache[name];
-  if (entry.final) return entry.text;
+  if (entry.final || pid == 0) return entry.text;
 
   const std::wstring path = imagePath(pid);
   if (path.empty()) {
