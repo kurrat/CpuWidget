@@ -16,7 +16,8 @@ struct RemoteData {
   std::wstring host;  // as the PC names itself
   bool haveSample = false;
   Sample sample;  // the latest
-  std::vector<std::pair<wchar_t, DriveHeat>> heat;  // is in the drives too, once they have come
+  std::wstring asleep;  // this and the heat are in the drives too, once they have come
+  std::vector<std::pair<wchar_t, DriveHeat>> heat;
   bool haveDrives = false;
   std::vector<DriveInfo> drives;
   std::vector<DiskRate> disks;  // empty until the first one has come

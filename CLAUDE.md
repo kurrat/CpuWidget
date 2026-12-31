@@ -22,3 +22,8 @@ for behaviour and limits, `PLAN.md` for scope and later ideas.
 - Own CPU use matters: nothing per process that needs a handle or a second system call per tick.
 - New settings go into the `Settings` struct, `loadSettings` and `saveSettings`, and into `ReadMe.md`.
 - Update `ReadMe.md` in the same session as a change in behaviour.
+
+## Release
+- Set the version in `CMakeLists.txt`, build clean, commit, tag `v<version>`, push to `origin` and `github`.
+- GitHub release with `CpuWidget-<version>-win-x64.zip` (both exes, `ReadMe.md`, `LICENSE`) and its `.sha256`.
+- The GitHub repo is public: commit with the noreply address set in this repo, no private host names or paths.

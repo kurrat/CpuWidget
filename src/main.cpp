@@ -721,10 +721,16 @@ int drawTemperature(HDC dc, UINT dpi, const RECT& area, const DriveInfo& drive) 
   return ground.left;
 }
 
-// The second line of a drive: read, written, temperature. `area` is the whole line.
+// The second line of a drive: read, written, temperature, or that it sleeps. `area` is the whole line.
 void paintDriveActivity(HDC dc, UINT dpi, const RECT& area, const DiskRate& rate, const DriveInfo& drive) {
   RECT cell = area;
   cell.left += scale(dpi, 5);
+  // Whether it sleeps is looked up less often than the rates: these show first that it woke up.
+  if (drive.asleep && rate.read < 1.0 && rate.written < 1.0) {
+    SetTextColor(dc, kTextDim);
+    DrawTextW(dc, L"sleeping", -1, &cell, DT_LEFT | kRowText);
+    return;
+  }
   auto draw = [&](const wchar_t* sign, double value) {
     wchar_t text[32];
     formatRate(text, 32, value);

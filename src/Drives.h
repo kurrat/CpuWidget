@@ -22,6 +22,7 @@ struct DriveInfo {
   // The worse of what Windows reports for the disk and what its own values say.
   DriveHealth health = DriveHealth::Unknown;
   std::wstring problem;   // what the disk's values show, e.g. "pending sectors: 8"; else empty
+  bool asleep = false;    // Windows has switched the disk off; its temperature is not known then
   int temperature = -1;   // degrees Celsius, -1: not known
   DriveHeat heat = DriveHeat::Normal;
   int lifeUsed = -1;      // percent of an SSD's rated life, -1: not known

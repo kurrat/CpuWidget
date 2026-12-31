@@ -15,7 +15,10 @@ const DWORD kLocalMs = 15 * 1000;         // free space of local drives
 const DWORD kNetworkMs = 2 * 60 * 1000;   // network drives: do not keep a server awake
 const DWORD kHealthMs = 30 * 60 * 1000;   // health changes slowly and the query is not free
 const DWORD kDetailsMs = 60 * 1000;       // temperature, wear and error counts of SSDs
-const DWORD kSpinningMs = 5 * 60 * 1000;  // the same of hard disks: do not keep them awake
+// The same of hard disks. Asking may wake one that sleeps, or keep one from falling
+// asleep, so one that is not in use is asked rarely and one that sleeps never.
+const DWORD kSpinningMs = 5 * 60 * 1000;
+const DWORD kSpinningIdleMs = 30 * 60 * 1000;
 const DWORD kHealthRetryMs = 60 * 1000;   // after a failed query (WMI not up yet at logon)
 const long kWmiTimeoutMs = 10 * 1000;
 
@@ -28,6 +31,8 @@ struct Disk {
   DriveHeat heat = DriveHeat::Normal;
   int lifeUsed = -1;
   bool spinning = false;
+  ULONGLONG readAt = 0;    // when its own values were read, 0: not yet
+  uint64_t transfers = 0;  // the reads and writes it had done by then
 
   DriveHealth health() const { return std::max(reported, measured); }
 };
@@ -331,24 +336,78 @@ void readTemperature(HANDLE device, Disk& disk, HeatLimits usual) {
     disk.heat = DriveHeat::Warm;
 }
 
-void readDetails(uint32_t number, Disk& disk) {
+// Without access rights, which the requests here do not need.
+HANDLE openDisk(uint32_t number) {
+  wchar_t path[40];
+  swprintf(path, 40, L"\\\\.\\PhysicalDrive%u", number);
+  return CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+}
+
+// Whether Windows has the disk switched on. This does not wake it.
+bool isAwake(HANDLE device) {
+  BOOL on = TRUE;
+  return !GetDevicePowerState(device, &on) || on;
+}
+
+bool isAsleep(uint32_t number) {
+  HANDLE device = openDisk(number);
+  if (device == INVALID_HANDLE_VALUE) return false;
+  const bool asleep = !isAwake(device);
+  CloseHandle(device);
+  return asleep;
+}
+
+// How many reads and writes there have been, from the counters of Windows.
+uint64_t countTransfers(HANDLE device) {
+  DISK_PERFORMANCE counters{};
+  DWORD bytes = 0;
+  if (!DeviceIoControl(device, IOCTL_DISK_PERFORMANCE, nullptr, 0, &counters, sizeof(counters), &bytes, nullptr))
+    return 0;
+  return static_cast<uint64_t>(counters.ReadCount) + counters.WriteCount;
+}
+
+// Is it time to read the values of this disk again?
+bool detailsWanted(HANDLE device, const Disk& disk, bool asked) {
+  if (!isAwake(device)) return false;
+  if (asked || !disk.spinning || disk.readAt == 0) return true;
+  const bool used = countTransfers(device) != disk.transfers;
+  return GetTickCount64() - disk.readAt >= (used ? kSpinningMs : kSpinningIdleMs);
+}
+
+// Reads the disk's own values if it is time to; else those of the last time stay.
+void readDetails(uint32_t number, Disk& disk, bool asked) {
+  HANDLE device = openDisk(number);
+  if (device == INVALID_HANDLE_VALUE) return;
+  if (!detailsWanted(device, disk, asked)) {
+    CloseHandle(device);
+    return;
+  }
+
   disk.measured = DriveHealth::Unknown;
   disk.problem.clear();
   disk.temperature = -1;
   disk.heat = DriveHeat::Normal;
   disk.lifeUsed = -1;
-
-  wchar_t path[40];
-  swprintf(path, 40, L"\\\\.\\PhysicalDrive%u", number);
-  HANDLE device = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                              0, nullptr);
-  if (device == INVALID_HANDLE_VALUE) return;
+  disk.readAt = GetTickCount64();
+  disk.transfers = countTransfers(device);
   disk.spinning = isSpinning(device);
   const bool nvme = readNvme(device, disk);
   if (!nvme) readSmart(device, disk);
   readTemperature(device, disk,
                   nvme ? HeatLimits{70, 80} : (disk.spinning ? HeatLimits{50, 60} : HeatLimits{60, 70}));
   CloseHandle(device);
+}
+
+// A new list from Windows: what is known of the same disks from their own values stays.
+void takeOver(DiskMap& disks, DiskMap& fresh) {
+  for (auto& [number, disk] : fresh) {
+    const auto before = disks.find(number);
+    if (before == disks.end() || before->second.name != disk.name) continue;
+    const DriveHealth reported = disk.reported;
+    disk = before->second;
+    disk.reported = reported;
+  }
+  disks.swap(fresh);
 }
 
 // ---------------------------------------------------------------- drives
@@ -375,8 +434,9 @@ void readDisks(DriveInfo& drive, const DiskMap& disks) {
       drive.device = disk.name;
       drive.health = disk.health();
       drive.problem = disk.problem;
-      drive.temperature = disk.temperature;
-      drive.heat = disk.heat;
+      drive.asleep = isAsleep(buffer.extents.Extents[i].DiskNumber);
+      drive.temperature = drive.asleep ? -1 : disk.temperature;
+      drive.heat = drive.asleep ? DriveHeat::Normal : disk.heat;
       drive.lifeUsed = disk.lifeUsed;
     }
   }
@@ -481,7 +541,6 @@ DWORD WINAPI worker(void*) {
   std::vector<DriveInfo> known;
   ULONGLONG healthDue = 0;
   ULONGLONG detailsDue = 0;
-  ULONGLONG spinningDue = 0;
   ULONGLONG networkDue = 0;
   bool asked = true;  // the first round asks everything
   const HANDLE events[] = {s.quit, s.wake};
@@ -499,17 +558,14 @@ DWORD WINAPI worker(void*) {
       DiskMap fresh;
       const bool ok = com && queryHealth(fresh);
       if (ok) {
-        disks.swap(fresh);
-        detailsDue = 0;  // the new entries have none yet
+        takeOver(disks, fresh);
+        detailsDue = 0;  // new entries have none yet
       }
       healthDue = GetTickCount64() + (ok ? kHealthMs : kHealthRetryMs);
     }
     if (asked || GetTickCount64() >= detailsDue) {
-      const bool all = asked || GetTickCount64() >= spinningDue;
-      for (auto& [number, disk] : disks)
-        if (all || !disk.spinning) readDetails(number, disk);
+      for (auto& [number, disk] : disks) readDetails(number, disk, asked);
       detailsDue = GetTickCount64() + kDetailsMs;
-      if (all) spinningDue = GetTickCount64() + kSpinningMs;
     }
     now = GetTickCount64();
     const bool network = asked || now >= networkDue;

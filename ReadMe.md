@@ -17,8 +17,34 @@ each gets the same three windows: CPU, drives and network. On such a PC runs
 
 Two exes, each on its own: no installer, no DLLs. Windows 10 or 11, x64.
 
+[Download the latest release](https://github.com/kurrat/CpuWidget/releases/latest)
+
+## Install
+1. Download `CpuWidget-<version>-win-x64.zip` from the
+   [latest release](https://github.com/kurrat/CpuWidget/releases/latest).
+2. Unpack it into a folder you may write to, `C:\Tools\CpuWidget` for example. The
+   settings are kept next to the exe, so `C:\Program Files` does not suit the widget.
+3. Start `CpuWidget.exe`. A widget appears in the top right corner and an icon in
+   the tray. Admin rights are not needed.
+4. To have it start with Windows: right click > **Start with Windows**.
+
+`CpuWidgetAgent.exe` is only needed to watch another PC, and belongs on that one:
+see [Other PCs](#other-pcs).
+
+The exes are not signed, so Windows may warn at the first start ("Windows protected
+your PC"): **More info** > **Run anyway**. To check the download first, compare the
+output of `Get-FileHash CpuWidget-<version>-win-x64.zip` in PowerShell with the
+`.sha256` file of the release.
+
+**Update**: exit CpuWidget (tray menu > **Exit**), replace the exe, start it again.
+The settings stay. On a PC with the agent, run `CpuWidgetAgent uninstall` as
+administrator, replace the exe and run `CpuWidgetAgent install` again, with the same
+`--port` and `--allow` as before.
+
+**Uninstall**: turn **Start with Windows** off, exit CpuWidget and delete the folder.
+For the agent, run `CpuWidgetAgent uninstall` as administrator, then delete the exe.
+
 ## Use
-Start `CpuWidget.exe`. A widget appears in the top right corner and an icon in the tray.
 
 | Where | Action | Effect |
 | --- | --- | --- |
@@ -93,8 +119,9 @@ A new window appears below the widget; it is as wide and moves on its own.
   green healthy, amber warning, red unhealthy, grey unknown. Network drives and
   RAM disks have none.
 - When a disk turns to warning or unhealthy, the name of its drives takes that
-  colour and shows the reason instead of the label, and a tray notification names the drive, the reason and the disk. This
-  also happens while the windows are hidden, as long as **Show drives** is on.
+  colour and shows the reason instead of the label, and a tray notification names the
+  drive, the reason and the disk. This also happens while the windows are hidden, as
+  long as **Show drives** is on.
 - A network drive whose server does not answer is listed as `offline`.
 
 Health is the worse of two sources:
@@ -109,7 +136,8 @@ Health is the worse of two sources:
 
 With **Show drive activity** a drive has a second line: what is read (R) and written
 (W) per second, and the temperature of the disk. Network drives and most RAM disks
-have no such figures and stay at one line.
+have no such figures and stay at one line. While Windows has the disk switched off,
+the line says `sleeping`.
 
 A high temperature has a coloured ground: amber when the disk is warm, red when it
 is hot. It also shows, in the first line, while the second lines are off. The limits
@@ -122,9 +150,15 @@ from it, and amber starts at least 5 °C below red. Where it reports none:
 | SATA SSD | 60 °C | 70 °C |
 | Hard disk | 50 °C | 60 °C |
 
-Local drives are read every 15 seconds, network drives every 2 minutes, the
-values of SSDs every minute, those of hard disks every 5 minutes, the status of Windows every 30 minutes, and all of
-them when a drive is plugged in, removed or mapped.
+Local drives are read every 15 seconds, network drives every 2 minutes, the disks'
+values every minute, the status of Windows every 30 minutes, and all of them when a
+drive is plugged in, removed or mapped.
+
+Reading its values may wake a sleeping hard disk or keep it from falling asleep.
+Hard disks are therefore read every 5 minutes while they are in use and every 30
+minutes when they are not. A disk that Windows has switched off is not asked at all.
+Windows does not know of a disk that went to sleep by itself, as many in USB cases
+do; such a one may wake up every 30 minutes.
 
 ### Network window
 One row per connected network interface: network cards first, then virtual ones
@@ -152,8 +186,7 @@ Then on the PC with the widget: menu > **Remotes** > **Add…**, and enter the
 name or the IP address of the other PC. Up to 8 PCs can be added.
 
 - Each PC gets a CPU window and a drives window, and a network window if you turn
-  it on. They show the name of the PC
-  and otherwise look and behave like those of this PC. New ones appear beside
+  it on. They show the name of the PC and otherwise look and behave like those of this PC. New ones appear beside
   the widget; each moves on its own and keeps its place.
 - **Remotes** has an entry per PC with **Show CPU**, **Show drives**,
   **Show network** and **Remove**, and **Rows** for the CPU windows of all other PCs. With 0 rows
@@ -163,8 +196,10 @@ name or the IP address of the other PC. Up to 8 PCs can be added.
 - The early warning and the drive health notifications work for the other PCs
   too and name the PC. The tray icon and its tip are about this PC only.
 - Memory, activity and network need an agent of version 1.2 or later, the colours of
-  the temperature 1.3. With an older one the widget shows the rest: replace the exe and run `install` again.
-- What the rows show and **Percent of one core** apply to all windows. A double click opens nothing in the windows of another PC.
+  the temperature 1.3, `sleeping` 1.3.1. With an older one the widget shows the rest:
+  update the agent (see [Install](#install)).
+- What the rows show and **Percent of one core** apply to all windows. A double click
+  opens nothing in the windows of another PC.
 
 The agent:
 
@@ -292,3 +327,6 @@ exes and the first line of the menu.
 | `src/version.h.in` | Template for the generated `version.h` |
 | `tools/make_icon.ps1` | Draws the icon |
 | `PLAN.md` | Scope of version 1.0 and ideas for later |
+
+## Licence
+[MIT](LICENSE)

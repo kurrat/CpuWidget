@@ -8,7 +8,10 @@ current CPU load and the processes using the most CPU, grouped by name.
 - One exe, no installer, no DLLs next to it, settings in an ini beside the exe.
 - Negligible own load (well under 1 % CPU at a 1 s refresh).
 
-## Version 1.0 (this pass)
+Versions 1.1 to 1.3 added the drives and network windows, memory and other PCs;
+`ReadMe.md` describes the present state.
+
+## Version 1.0
 1. Build setup: CMake + Ninja with MSYS2 UCRT64 gcc, as in LogView; `build_gcc.bat`.
 2. Sampler: `NtQuerySystemInformation(SystemProcessInformation)` once per tick,
    CPU-time deltas per process (keyed by PID + creation time), summed by image name.

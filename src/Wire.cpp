@@ -168,9 +168,12 @@ std::string wireMemory(const Memory& memory) {
 }
 
 std::string wireDrives(const std::vector<DriveInfo>& drives) {
-  // The heat has a line of its own: in the line D it would confuse older widgets.
+  // What came later has lines of its own: in the line D it would confuse older widgets.
   const size_t count = std::min(drives.size(), kMaxDrives);
-  std::string line = "T";
+  std::string line = "S";
+  for (size_t i = 0; i < count; ++i)
+    if (drives[i].asleep) addText(line, std::wstring(1, drives[i].letter));
+  line += "\nT";
   for (size_t i = 0; i < count; ++i) {
     addText(line, std::wstring(1, drives[i].letter));
     addNumber(line, static_cast<int>(drives[i].heat));
@@ -300,6 +303,14 @@ WireLine wireRead(const std::string& line, WireData& into) {
     if (!fields.ok) return WireLine::Unknown;
     into.network = std::move(network);
     return WireLine::Network;
+  }
+
+  if (kind == "S") {
+    std::wstring asleep;
+    while (fields.ok && fields.left() >= 1 && asleep.size() < kMaxDrives) asleep += fields.letter();
+    if (!fields.ok) return WireLine::Unknown;
+    into.asleep = std::move(asleep);
+    return WireLine::Asleep;
   }
 
   if (kind == "T") {
